@@ -519,7 +519,8 @@ impl WindowsWindow {
 
             (dwexstyle, dwstyle)
         };
-        if graphics.uses_direct_composition() {
+        // Fork modification: native children need redirected surfaces of their own.
+        if graphics.uses_direct_composition() && !cfg!(feature = "native-child-windows") {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
 
@@ -1062,9 +1063,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
+        let mut renderer = self.state.renderer.borrow_mut();
+        #[cfg(feature = "native-child-windows")]
+        renderer.sync_native_children().log_err();
+        renderer
             .draw(scene, self.state.background_appearance.get())
             .log_err();
     }

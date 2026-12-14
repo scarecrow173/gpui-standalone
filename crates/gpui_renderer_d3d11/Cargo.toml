@@ -15,6 +15,8 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
+# Fork modification: opt in to visible native child HWNDs under DirectComposition.
+native-child-windows = ["windows/Win32_Graphics_Dwm"]
 test-support = ["gpui/test-support", "dep:image"]
 
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -15,6 +15,8 @@ path = "src/gpui_platform.rs"
 doctest = false
 
 [features]
+# Fork modification: opt in to visible native child HWNDs under DirectComposition.
+native-child-windows = ["gpui_platform_windows/native-child-windows"]
 default = ["multithreaded"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
