@@ -15,6 +15,8 @@ path = "src/gpui_platform_windows.rs"
 doctest = false
 
 [features]
+# Fork modification: opt in to visible native child HWNDs under DirectComposition.
+native-child-windows = ["d3d11", "gpui_renderer_d3d11/native-child-windows"]
 default = ["gpui/default", "d3d11"]
 # Without a renderer, the Windows platform can run headless but cannot open windows.
 d3d11 = ["dep:gpui_renderer_d3d11"]

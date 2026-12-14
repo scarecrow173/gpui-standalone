@@ -151,10 +151,18 @@ impl Drop for Annotation<'_> {
     }
 }
 
+// Fork modification: native HWNDs can occupy holes in the DComp swap chain.
+#[cfg(feature = "native-child-windows")]
+#[path = "child_partition.rs"]
+mod child_partition;
+
 struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    // None: original full visual. Some(empty): children cover the entire client.
+    #[cfg(feature = "native-child-windows")]
+    partition: Option<Vec<child_partition::Rect>>,
 }
 
 impl DirectXRendererDevices {
@@ -318,6 +326,23 @@ impl D3D11Renderer {
                 .Present(0, DXGI_PRESENT(0))
         };
         result.ok().context("Presenting swap chain failed")
+    }
+
+    /// Whether this renderer is currently using DirectComposition.
+    #[cfg(feature = "native-child-windows")]
+    pub fn uses_direct_composition(&self) -> bool {
+        self.direct_composition.is_some()
+    }
+
+    /// Synchronize visible native children from the owning window thread.
+    #[cfg(feature = "native-child-windows")]
+    pub fn sync_native_children(&mut self) -> Result<()> {
+        if let (Some(composition), Some(resources)) =
+            (&mut self.direct_composition, &self.resources)
+        {
+            composition.sync_children(self.hwnd, &resources.swap_chain)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -1089,6 +1114,8 @@ impl DirectComposition {
             comp_device,
             comp_target,
             comp_visual,
+            #[cfg(feature = "native-child-windows")]
+            partition: None,
         })
     }
 
@@ -1097,6 +1124,108 @@ impl DirectComposition {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
             self.comp_device.Commit()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-child-windows")]
+impl DirectComposition {
+    fn sync_children(&mut self, parent: HWND, swap_chain: &IDXGISwapChain1) -> Result<()> {
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, POINT, RECT},
+                Graphics::{Dwm::DwmFlush, Gdi::ScreenToClient},
+                UI::WindowsAndMessaging::{
+                    EnumChildWindows, GA_PARENT, GW_CHILD, GetAncestor, GetClientRect, GetWindow,
+                    GetWindowRect, IsWindowVisible,
+                },
+            },
+            core::BOOL,
+        };
+
+        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+            // EnumChildWindows runs callbacks synchronously before the Vec goes out of scope.
+            let children = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+            children.push(hwnd);
+            BOOL(1)
+        }
+
+        if self.partition.is_none() && unsafe { GetWindow(parent, GW_CHILD) }.is_err() {
+            return Ok(());
+        }
+        let mut client = RECT::default();
+        let mut children: Vec<HWND> = Vec::new();
+        unsafe {
+            GetClientRect(parent, &mut client)?;
+            let _ = EnumChildWindows(
+                Some(parent),
+                Some(collect),
+                LPARAM((&raw mut children) as isize),
+            );
+        }
+        if client.left >= client.right || client.top >= client.bottom {
+            return Ok(());
+        }
+        let mut holes = Vec::new();
+        for child in children {
+            // Ancestors already cover their descendants. A nested child may
+            // extend beyond its parent's bounds, but is clipped by Windows.
+            if unsafe {
+                !IsWindowVisible(child).as_bool() || GetAncestor(child, GA_PARENT) != parent
+            } {
+                continue;
+            }
+            let mut rect = RECT::default();
+            unsafe {
+                GetWindowRect(child, &mut rect)?;
+            }
+            let mut upper = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let mut lower = POINT {
+                x: rect.right,
+                y: rect.bottom,
+            };
+            unsafe {
+                ScreenToClient(parent, &mut upper).ok()?;
+                ScreenToClient(parent, &mut lower).ok()?;
+            }
+            holes.push((upper.x, upper.y, lower.x, lower.y));
+        }
+        let next = child_partition::visible_area(
+            (client.left, client.top, client.right, client.bottom),
+            &holes,
+        );
+        if next == self.partition {
+            return Ok(());
+        }
+
+        // Build a detached tree. A failed COM call leaves the last good tree
+        // intact, and the cache is not advanced until Commit succeeds.
+        unsafe {
+            let root = if let Some(rects) = &next {
+                let root = self.comp_device.CreateVisual()?;
+                for &(left, top, right, bottom) in rects {
+                    let leaf = self.comp_device.CreateVisual()?;
+                    leaf.SetContent(swap_chain)?;
+                    let clip = self.comp_device.CreateRectangleClip()?;
+                    clip.SetLeft2(left as f32)?;
+                    clip.SetTop2(top as f32)?;
+                    clip.SetRight2(right as f32)?;
+                    clip.SetBottom2(bottom as f32)?;
+                    leaf.SetClip(&clip)?;
+                    root.AddVisual(&leaf, false, None)?;
+                }
+                root
+            } else {
+                self.comp_visual.clone()
+            };
+            self.comp_target.SetRoot(&root)?;
+            self.comp_device.Commit()?;
+            self.partition = next;
+            DwmFlush().log_err();
         }
         Ok(())
     }

@@ -32,6 +32,9 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+// Fork modification: resync hosted HWNDs even when GPUI has no frame to draw.
+#[cfg(feature = "native-child-windows")]
+const NATIVE_CHILD_TIMER_ID: usize = 2;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -300,6 +303,17 @@ impl WindowsWindowInner {
     }
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        #[cfg(feature = "native-child-windows")]
+        if wparam.0 == NATIVE_CHILD_TIMER_ID {
+            // A nested Windows loop may run during a draw or device replacement.
+            // In that case the next tick retries, without reentering the renderer.
+            if !self.destroyed.get()
+                && let Ok(mut renderer) = self.state.renderer.try_borrow_mut()
+            {
+                renderer.sync_native_children().log_err();
+            }
+            return Some(0);
+        }
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
             let mut runnables = self.main_receiver.clone().try_iter();
             while let Some(Ok(runnable)) = runnables.next() {
@@ -866,6 +880,21 @@ impl WindowsWindowInner {
     }
 
     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
+        #[cfg(feature = "native-child-windows")]
+        if self.state.renderer.borrow().uses_direct_composition() {
+            // HWND-scoped timers are removed automatically on window destruction.
+            if unsafe {
+                SetTimer(
+                    Some(handle),
+                    NATIVE_CHILD_TIMER_ID,
+                    USER_TIMER_MINIMUM,
+                    None,
+                )
+            } == 0
+            {
+                log::error!("could not arm native child synchronization timer");
+            }
+        }
         if self.hide_title_bar {
             notify_frame_changed(handle);
             Some(0)
