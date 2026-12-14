@@ -1,23 +1,82 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+#[cfg(feature = "runtime_shaders")]
+const PRECOMPILED_SHADER_FILE: &str = "stitched_shaders.metal";
+#[cfg(not(feature = "runtime_shaders"))]
+const PRECOMPILED_SHADER_FILE: &str = "shaders.metallib";
+
+/// Builds that target Apple platforms embed compiled Metal shaders.
+///
+/// On macOS they are compiled with `xcrun metal` and `xcrun metallib`. Other hosts
+/// (e.g. cross-compiling from Linux) have no Metal toolchain, so set `GPUI_SHADERS_DIR`
+/// to a directory containing `shaders.metallib` (or `stitched_shaders.metal` when the
+/// `runtime_shaders` feature is enabled) from `gpui_platform_apple`'s `OUT_DIR` in a
+/// macOS build.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    println!("cargo:rerun-if-env-changed=GPUI_SHADERS_DIR");
+
+    let targets_apple =
+        env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| matches!(os.as_str(), "macos" | "ios"));
+    if !targets_apple {
+        return;
+    }
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+
     // docs.rs builds Apple targets on a Linux host, which has no Metal compiler.
     // Rustdoc only needs the files that `metal_renderer` includes to exist.
-    println!("cargo:rerun-if-env-changed=DOCS_RS");
-    if std::env::var_os("DOCS_RS").is_some() {
-        write_placeholder_shaders();
+    if env::var_os("DOCS_RS").is_some() {
+        write_placeholder_shaders(&out_dir);
+        return;
+    }
+
+    if let Some(shaders_dir) = env::var_os("GPUI_SHADERS_DIR") {
+        copy_precompiled_shaders(Path::new(&shaders_dir), &out_dir);
         return;
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     apple_build::run();
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+        if debug_assertions {
+            write_placeholder_shaders(&out_dir);
+        } else {
+            panic!(
+                "Release builds for Apple targets compile Metal shaders with xcrun metal, \
+                 which only runs on macOS. Set GPUI_SHADERS_DIR to a directory containing \
+                 {PRECOMPILED_SHADER_FILE} from gpui_platform_apple's OUT_DIR in a macOS build."
+            );
+        }
+    }
 }
 
-fn write_placeholder_shaders() {
-    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+fn copy_precompiled_shaders(shaders_dir: &Path, out_dir: &Path) {
+    println!("cargo:rerun-if-changed={}", shaders_dir.display());
+    let source = shaders_dir.join(PRECOMPILED_SHADER_FILE);
+    fs::copy(&source, out_dir.join(PRECOMPILED_SHADER_FILE)).unwrap_or_else(|error| {
+        panic!(
+            "Failed to copy {} from GPUI_SHADERS_DIR: {error}",
+            source.display()
+        )
+    });
+}
+
+/// Lets debug and docs builds for Apple targets succeed on hosts without `xcrun metal`.
+/// The resulting binary cannot create a Metal renderer.
+fn write_placeholder_shaders(out_dir: &Path) {
     for name in ["shaders.metallib", "stitched_shaders.metal"] {
         let path = out_dir.join(name);
-        std::fs::write(&path, [])
+        fs::write(&path, [])
             .unwrap_or_else(|error| panic!("failed to write {}: {error}", path.display()));
     }
 }
