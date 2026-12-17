@@ -81,49 +81,89 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     }
 }
 
-/// Returns the current platform's text system for benchmark contexts, built once per
-/// thread and shared by every context on it.
-///
-/// On Linux, builds [`gpui_renderer_wgpu::CosmicTextSystem`] directly so benchmarks get real text
-/// shaping with `--features bench-support` alone, without requiring `x11`/`wayland` or
-/// spawning a full platform dispatcher.
+/// Returns the current platform's [`current_text_system`] for benchmark contexts, built once
+/// per thread and shared by every context on it.
 #[cfg(feature = "bench-support")]
 pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
     thread_local! {
-        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = {
-            #[cfg(target_os = "linux")]
-            {
-                std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                current_platform(true).text_system()
-            }
-        };
+        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = current_text_system();
     }
     TEXT_SYSTEM.with(|text_system| text_system.clone())
 }
 
-/// Returns a new [`HeadlessRenderer`] for the current platform, if available.
-#[cfg(any(feature = "bench-support", feature = "test-support"))]
+/// Returns a new instance of the current platform's real text system, built without a
+/// [`Platform`].
+///
+/// Headless platforms may shape no text, and the macOS platform can only be created on the main
+/// thread, so tests and benchmarks that exercise text shaping use this instead of
+/// `current_platform(true).text_system()`.
+#[cfg(feature = "text-system")]
+pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    cfg_select! {
+        target_os = "linux" => {
+            std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
+        }
+        target_os = "windows" => {
+            gpui_platform_windows::text_system().expect("failed to create DirectWriteTextSystem")
+        }
+        target_os = "macos" => std::sync::Arc::new(gpui_platform_macos::AppleTextSystem::new()),
+        _ => current_platform(true).text_system(),
+    }
+}
+
+/// Returns a new headless renderer for the current platform, if available.
+#[cfg(feature = "headless-renderer")]
 pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>>
 {
-    #[cfg(target_os = "macos")]
-    {
-        Ok(Some(Box::new(
+    cfg_select! {
+        target_os = "macos" => Ok(Some(Box::new(
             gpui_platform_macos::metal_renderer::MetalHeadlessRenderer::new()?,
-        )))
+        ))),
+        target_os = "linux" => Ok(Some(Box::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?))),
+        target_os = "windows" => Ok(Some(Box::new(
+            gpui_platform_windows::D3D11HeadlessRenderer::new()?,
+        ))),
+        _ => Ok(None),
     }
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        gpui_renderer_wgpu::WgpuHeadlessRenderer::new()
-            .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
-    }
+#[cfg(all(
+    test,
+    target_os = "windows",
+    feature = "headless-renderer",
+    feature = "text-system"
+))]
+mod windows_tests {
+    use super::*;
+    use gpui::{DevicePixels, Font, FontRun, Scene, Size, px};
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Ok(None)
+    #[test]
+    fn windows_factory_and_text_system_do_not_require_a_platform() -> anyhow::Result<()> {
+        let text_system = current_text_system();
+        let font_id = text_system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let layout = text_system.layout_line("abc", px(16.0), &[FontRun { font_id, len: 3 }]);
+        assert!(layout.width.as_f32() > 0.0);
+
+        let mut renderer = current_headless_renderer()?
+            .expect("Windows should provide a Direct3D 11 headless renderer");
+        let specs = renderer
+            .gpu_specs()
+            .expect("Windows headless renderer should report GPU specs");
+        assert!(!specs.device_name.is_empty());
+
+        let image = renderer.render_scene_to_image(
+            &Scene::default(),
+            Size {
+                width: DevicePixels(4),
+                height: DevicePixels(4),
+            },
+        )?;
+        assert_eq!(image.dimensions(), (4, 4));
+        assert!(image.pixels().all(|pixel| pixel.0 == [0, 0, 0, 255]));
+        Ok(())
     }
 }
 
