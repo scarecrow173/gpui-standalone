@@ -53,7 +53,7 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{DynamicImage, Frame, Rgba};
@@ -1555,7 +1555,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 }
 
 /// A renderer for headless windows that can produce real rendered output.
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub trait PlatformHeadlessRenderer {
     /// Render a scene and return the result as an RGBA image.
     fn render_scene_to_image(
@@ -1573,6 +1573,13 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+
+    /// Returns information about the adapter rendering headless frames, when the
+    /// backend exposes it. Software adapters such as WARP are marked in
+    /// [`GpuSpecs::is_software_emulated`].
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        None
+    }
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]

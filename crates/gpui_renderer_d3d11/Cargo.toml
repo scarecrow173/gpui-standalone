@@ -17,7 +17,10 @@ doctest = false
 [features]
 # Fork modification: opt in to visible native child HWNDs under DirectComposition.
 native-child-windows = ["windows/Win32_Graphics_Dwm"]
-test-support = ["gpui/test-support", "dep:image"]
+bench-support = ["gpui/bench-support", "headless-renderer"]
+test-support = ["gpui/test-support", "headless-renderer"]
+# A renderer that draws scenes into an offscreen texture and reads them back.
+headless-renderer = ["gpui/headless-renderer", "dep:image"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow.workspace = true
@@ -37,3 +40,10 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+image.workspace = true
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]

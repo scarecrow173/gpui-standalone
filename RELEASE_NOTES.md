@@ -42,6 +42,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui_platform: Add `headless-renderer` and `text-system` features. On Windows, `current_headless_renderer` returns a Direct3D 11 renderer that uses the same pipelines that draw windows, and `current_text_system` / `gpui_platform_windows::text_system` creates a DirectWrite text system without creating a platform or window.
+- gpui: `PlatformHeadlessRenderer::gpu_specs` reports adapter information where supported, including whether a software adapter such as WARP is in use.
+
 ### Changed
 
 ### Fixed
