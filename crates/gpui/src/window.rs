@@ -7983,7 +7983,8 @@ impl Window {
     ) {
         let mut cx = self.to_async(cx);
         self.platform_window.on_should_close(Box::new(move || {
-            cx.update(|window, cx| f(window, cx)).unwrap_or(true)
+            // Failure to evaluate a veto is not permission to discard a window.
+            cx.update(|window, cx| f(window, cx)).unwrap_or(false)
         }))
     }
 
