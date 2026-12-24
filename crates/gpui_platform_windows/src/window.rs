@@ -191,6 +191,7 @@ struct WindowsWindowState {
     click_state: ClickState,
     /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
     resizing_cursor: Cell<bool>,
+    capture_buttons: CaptureButtons,
     caption_button_press: Cell<CaptionButtonPress>,
     pending_caption_cancel: Cell<Option<Task<()>>>,
 
@@ -281,6 +282,7 @@ impl WindowsWindowState {
             force_render_pending: Cell::new(false),
             click_state,
             resizing_cursor: Cell::new(false),
+            capture_buttons: CaptureButtons::default(),
             caption_button_press: Cell::new(caption_button_press),
             pending_caption_cancel: Cell::new(None),
             display: Cell::new(display),
@@ -1940,6 +1942,40 @@ impl CaptionButton {
     }
 }
 
+/// Client presses that acquired capture on this HWND.
+#[derive(Default)]
+struct CaptureButtons(Cell<u8>);
+
+impl CaptureButtons {
+    fn bit(button: MouseButton) -> u8 {
+        match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+            MouseButton::Navigate(NavigationDirection::Back) => 8,
+            MouseButton::Navigate(NavigationDirection::Forward) => 16,
+        }
+    }
+
+    fn press(&self, button: MouseButton) {
+        self.0.set(self.0.get() | Self::bit(button));
+    }
+
+    fn release_last(&self, button: MouseButton) -> bool {
+        let previous = self.0.get();
+        self.0.set(previous & !Self::bit(button));
+        previous != 0 && self.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.get() == 0
+    }
+
+    fn clear(&self) {
+        self.0.set(0);
+    }
+}
+
 /// Tracks capture separately from permission to perform the caption action.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum CaptionButtonPress {
@@ -2562,6 +2598,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    mod capture_probe;
     mod input;
     #[cfg(feature = "native-child-windows")]
     mod native_child_repaint;
