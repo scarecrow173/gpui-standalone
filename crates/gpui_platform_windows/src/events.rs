@@ -102,6 +102,47 @@ impl CaptureButtons {
         old != 0 && next == 0
     }
 
+    // SetCapture can synchronously deliver WM_CAPTURECHANGED, even
+    // when the message's destination identifies this same window.
+    // Acquire only when the thread's real owner differs and register
+    // the press only after ownership has been confirmed.
+    fn acquire(&self, handle: HWND, button: MouseButton) -> bool {
+        // SAFETY: invoked on the window's owning thread, with its live HWND.
+        if unsafe { GetCapture() } != handle {
+            // SAFETY: handle is our live window on this UI thread.
+            unsafe { SetCapture(handle) };
+        }
+        // SAFETY: thread-local capture status; SetCapture's return is
+        // the previous owner and cannot attest this acquisition.
+        if unsafe { GetCapture() } == handle {
+            self.press(button);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&self, handle: HWND, button: MouseButton) {
+        // ReleaseCapture may synchronously notify the losing window;
+        // retire the last owned bit before making that call. Never
+        // release another HWND's capture after a genuine transfer.
+        // SAFETY: these Win32 APIs operate on the current UI thread.
+        if self.release_last(button) && unsafe { GetCapture() } == handle {
+            // SAFETY: this window still owns the current thread's capture.
+            unsafe { ReleaseCapture().log_err() };
+        }
+    }
+
+    fn capture_changed(&self, handle: HWND, gaining: HWND, current: HWND) -> bool {
+        // WM_CAPTURECHANGED names the new owner, not an unconditional
+        // loss. Confirm a self-transition with the actual thread owner.
+        // An external transition (including null) still cancels once.
+        if gaining == handle && current == handle {
+            return false;
+        }
+        self.clear()
+    }
+
     fn clear(&self) -> bool {
         self.0.replace(0) != 0
     }
@@ -214,7 +255,17 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_CAPTURECHANGED => {
-                self.cancel_captured_gesture();
+                let gaining = HWND(lparam.0 as *mut core::ffi::c_void);
+                // SAFETY: the window procedure runs on the capture's
+                // owning thread. lParam identifies the gaining HWND.
+                let current = unsafe { GetCapture() };
+                if self
+                    .state
+                    .capture_buttons
+                    .capture_changed(handle, gaining, current)
+                {
+                    self.notify_capture_lost();
+                }
                 Some(0)
             }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
@@ -622,9 +673,9 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        self.state.capture_buttons.press(button);
-        // SAFETY: handle is the current window on its owning thread.
-        unsafe { SetCapture(handle) };
+        if !self.state.capture_buttons.acquire(handle, button) {
+            self.cancel_captured_gesture();
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -654,11 +705,7 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        // ReleaseCapture notifies synchronously; clear our button ledger first.
-        // SAFETY: GetCapture/ReleaseCapture operate on this UI thread.
-        if self.state.capture_buttons.release_last(button) && unsafe { GetCapture() } == handle {
-            unsafe { ReleaseCapture().log_err() };
-        }
+        self.state.capture_buttons.release(handle, button);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -1201,9 +1248,13 @@ impl WindowsWindowInner {
     }
 
     fn cancel_captured_gesture(&self) {
-        if self.state.capture_buttons.clear()
-            && let Some(mut notify) = self.state.callbacks.mouse_capture_lost.take()
-        {
+        if self.state.capture_buttons.clear() {
+            self.notify_capture_lost();
+        }
+    }
+
+    fn notify_capture_lost(&self) {
+        if let Some(mut notify) = self.state.callbacks.mouse_capture_lost.take() {
             notify();
             self.state.callbacks.mouse_capture_lost.set(Some(notify));
         }
@@ -1254,11 +1305,7 @@ impl WindowsWindowInner {
         if in_client && let Some(mut func) = self.state.callbacks.input.take() {
             // A custom chrome hitbox is inside the client rectangle despite
             // its NC hit-test code. Take capture before delivering the press.
-            unsafe {
-                SetCapture(handle);
-            }
-            if unsafe { GetCapture() } == handle {
-                self.state.capture_buttons.press(button);
+            if self.state.capture_buttons.acquire(handle, button) {
                 let scale = self.state.scale_factor.get();
                 let count = self.state.click_state.update(
                     button,
@@ -1319,11 +1366,7 @@ impl WindowsWindowInner {
             if unsafe { ScreenToClient(handle, &mut cursor) }.as_bool() {
                 // The client and NC up paths share the same chord ledger. Use
                 // the original signed client pixel coordinates without narrowing.
-                if self.state.capture_buttons.release_last(button)
-                    && unsafe { GetCapture() } == handle
-                {
-                    unsafe { ReleaseCapture().log_err() };
-                }
+                self.state.capture_buttons.release(handle, button);
                 if let Some(mut func) = self.state.callbacks.input.take() {
                     let scale = self.state.scale_factor.get();
                     func(PlatformInput::MouseUp(MouseUpEvent {
@@ -2060,7 +2103,335 @@ fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod capture_tests {
-    use super::{CaptureButtons, MouseButton};
+    use super::{CaptureButtons, MouseButton, NavigationDirection};
+    use std::cell::{Cell, RefCell};
+    use windows::{
+        Win32::{
+            Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+            System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+            UI::{
+                Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+                WindowsAndMessaging::*,
+            },
+        },
+        core::w,
+    };
+
+    #[test]
+    fn self_transition_requires_matching_gaining_and_current_owner() {
+        let owner = HWND(1_usize as *mut core::ffi::c_void);
+        let other = HWND(2_usize as *mut core::ffi::c_void);
+        let ledger = CaptureButtons::default();
+        ledger.press(MouseButton::Left);
+        ledger.press(MouseButton::Right);
+        assert!(!ledger.capture_changed(owner, owner, owner));
+        assert!(ledger.contains(MouseButton::Left));
+        assert!(ledger.contains(MouseButton::Right));
+        assert!(!ledger.release_last(MouseButton::Left));
+        assert!(!ledger.capture_changed(owner, owner, owner));
+        assert!(ledger.release_last(MouseButton::Right));
+        assert!(!ledger.capture_changed(owner, HWND::default(), HWND::default()));
+        for (gaining, current) in [
+            (owner, other),
+            (other, owner),
+            (other, other),
+            (HWND::default(), HWND::default()),
+        ] {
+            ledger.press(MouseButton::Middle);
+            assert!(ledger.capture_changed(owner, gaining, current));
+            assert!(!ledger.capture_changed(owner, gaining, current));
+            assert_eq!(ledger.first_pressed(), None);
+        }
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        owner: Cell<HWND>,
+        ledger: CaptureButtons,
+        losses: Cell<usize>,
+        changes: RefCell<Vec<(HWND, HWND)>>,
+        inputs: RefCell<Vec<(MouseButton, bool, [i16; 2])>>,
+        moves: RefCell<Vec<(Option<MouseButton>, [i16; 2])>>,
+    }
+
+    thread_local! {
+        static PROBE: Probe = Probe::default();
+    }
+
+    fn position(lparam: LPARAM) -> [i16; 2] {
+        let raw = lparam.0 as u32;
+        [raw as u16 as i16, (raw >> 16) as u16 as i16]
+    }
+
+    fn probe_button(msg: u32, wparam: WPARAM) -> Option<(MouseButton, bool)> {
+        let button = match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
+            WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
+            WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
+            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let nav = match ((wparam.0 >> 16) & 0xffff) as u16 {
+                    XBUTTON1 => NavigationDirection::Back,
+                    XBUTTON2 => NavigationDirection::Forward,
+                    _ => return None,
+                };
+                MouseButton::Navigate(nav)
+            }
+            _ => return None,
+        };
+        Some((
+            button,
+            matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            ),
+        ))
+    }
+
+    // A native same-thread HWND procedure, using the exact production
+    // capture operations. It deliberately needs no GPU, desktop focus,
+    // or physical pointer. Sending messages tests the Win32 transition
+    // lifecycle, not a claim that hardware input was routed from outside.
+    unsafe extern "system" fn probe_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if PROBE.with(|p| p.owner.get() == hwnd) {
+            if msg == WM_CAPTURECHANGED {
+                let gaining = HWND(lparam.0 as *mut core::ffi::c_void);
+                // SAFETY: this is the window procedure of our UI thread.
+                let current = unsafe { GetCapture() };
+                PROBE.with(|p| {
+                    p.changes.borrow_mut().push((gaining, current));
+                    if p.ledger.capture_changed(hwnd, gaining, current) {
+                        p.losses.set(p.losses.get() + 1);
+                    }
+                });
+                return LRESULT(0);
+            }
+            if msg == WM_MOUSEMOVE {
+                PROBE.with(|p| {
+                    p.moves
+                        .borrow_mut()
+                        .push((p.ledger.first_pressed(), position(lparam)))
+                });
+                return LRESULT(0);
+            }
+            if let Some((button, down)) = probe_button(msg, wparam) {
+                PROBE.with(|p| {
+                    // Do not hold a RefCell borrow across SetCapture/
+                    // ReleaseCapture: our wndproc can reenter now.
+                    if down {
+                        p.ledger.acquire(hwnd, button);
+                    } else {
+                        p.ledger.release(hwnd, button);
+                    }
+                    p.inputs.borrow_mut().push((button, down, position(lparam)));
+                });
+                return LRESULT(0);
+            }
+        }
+        // SAFETY: default processing for this thread's valid test HWND.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: the test owns the HWND on this thread.
+            unsafe {
+                if GetCapture() == self.0 {
+                    let _ = ReleaseCapture();
+                }
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn windows() -> [TestWindow; 2] {
+        // SAFETY: the class and windows remain on this test's UI thread,
+        // with the executable's valid module handle and static strings.
+        unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let class = w!("GPUICaptureLifecycleRegression1927");
+            let definition = WNDCLASSW {
+                hInstance: instance,
+                lpfnWndProc: Some(probe_wndproc),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&definition), 0);
+            let create = || {
+                TestWindow(
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        class,
+                        w!("Capture lifecycle test"),
+                        WS_OVERLAPPEDWINDOW,
+                        0,
+                        0,
+                        100,
+                        100,
+                        None,
+                        None,
+                        Some(instance),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            };
+            [create(), create()]
+        }
+    }
+
+    fn assert_owner(expected: HWND) {
+        // SAFETY: test thread has a real message queue and live HWNDs.
+        unsafe {
+            assert_eq!(GetCapture(), expected, "thread capture owner");
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(GetCurrentThreadId(), &mut info).unwrap();
+            assert_eq!(
+                info.hwndCapture, expected,
+                "independent GUI-thread capture owner"
+            );
+        }
+    }
+
+    fn send_button(hwnd: HWND, button: MouseButton, down: bool, at: [i16; 2]) {
+        let (msg, nav) = match (button, down) {
+            (MouseButton::Left, true) => (WM_LBUTTONDOWN, 0),
+            (MouseButton::Left, false) => (WM_LBUTTONUP, 0),
+            (MouseButton::Right, true) => (WM_RBUTTONDOWN, 0),
+            (MouseButton::Right, false) => (WM_RBUTTONUP, 0),
+            (MouseButton::Middle, true) => (WM_MBUTTONDOWN, 0),
+            (MouseButton::Middle, false) => (WM_MBUTTONUP, 0),
+            (MouseButton::Navigate(direction), down) => (
+                if down { WM_XBUTTONDOWN } else { WM_XBUTTONUP },
+                if direction == NavigationDirection::Back {
+                    XBUTTON1
+                } else {
+                    XBUTTON2
+                },
+            ),
+        };
+        // SAFETY: synchronous messages only to the owned test HWND.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                msg,
+                Some(WPARAM(usize::from(nav) << 16)),
+                Some(packed(at)),
+            );
+        }
+    }
+
+    fn packed([x, y]: [i16; 2]) -> LPARAM {
+        LPARAM((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize)
+    }
+
+    fn exercise_chord(hwnd: HWND, first: MouseButton, second: MouseButton) {
+        PROBE.with(|p| {
+            assert!(p.ledger.first_pressed().is_none());
+            p.losses.set(0);
+            p.changes.borrow_mut().clear();
+            p.inputs.borrow_mut().clear();
+            p.moves.borrow_mut().clear();
+        });
+        send_button(hwnd, first, true, [12, 12]);
+        assert_owner(hwnd);
+        let before = PROBE.with(|p| p.changes.borrow().len());
+        send_button(hwnd, second, true, [16, 16]);
+        assert_owner(hwnd);
+        assert_eq!(
+            PROBE.with(|p| p.changes.borrow().len()),
+            before,
+            "second down must not call redundant SetCapture"
+        );
+        // An explicit self-transition under the real owner tests the
+        // message classification even on OS builds that do not emit it.
+        // SAFETY: synchronous synthetic notification to the test HWND.
+        unsafe {
+            SendMessageW(hwnd, WM_CAPTURECHANGED, None, Some(LPARAM(hwnd.0 as isize)));
+        }
+        assert_eq!(
+            PROBE.with(|p| p.losses.get()),
+            0,
+            "self-transition must not cancel active chord"
+        );
+        send_button(hwnd, first, false, [16, 16]);
+        assert_owner(hwnd);
+        // Synthetic outside coordinates exercise the real HWND callback,
+        // not physical routing. The independent API still observes capture.
+        // SAFETY: synchronous message to our test HWND.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(packed([-50, 180])));
+        }
+        assert_eq!(
+            PROBE.with(|p| p.moves.borrow().clone()),
+            [(Some(second), [-50, 180])]
+        );
+        send_button(hwnd, second, false, [-50, 180]);
+        assert_owner(HWND::default());
+        PROBE.with(|p| {
+            assert_eq!(
+                p.losses.get(),
+                0,
+                "normal final release is not capture loss"
+            );
+            assert_eq!(
+                p.inputs.borrow().as_slice(),
+                &[
+                    (first, true, [12, 12]),
+                    (second, true, [16, 16]),
+                    (first, false, [16, 16]),
+                    (second, false, [-50, 180]),
+                ]
+            );
+            assert!(p.ledger.first_pressed().is_none());
+        });
+    }
+
+    #[test]
+    fn native_hwnd_chord_release_and_external_transfer() {
+        let [owner, other] = windows();
+        PROBE.with(|p| p.owner.set(owner.0));
+        for first in MouseButton::all() {
+            for second in MouseButton::all().into_iter().filter(|b| *b != first) {
+                exercise_chord(owner.0, first, second);
+            }
+        }
+        // Single-button control and a genuine transfer to a second HWND.
+        send_button(owner.0, MouseButton::Left, true, [12, 12]);
+        assert_owner(owner.0);
+        send_button(owner.0, MouseButton::Left, false, [-50, 180]);
+        assert_owner(HWND::default());
+        let before = PROBE.with(|p| p.losses.get());
+        send_button(owner.0, MouseButton::Right, true, [12, 12]);
+        send_button(owner.0, MouseButton::Middle, true, [12, 12]);
+        assert_owner(owner.0);
+        // SAFETY: another window on this same test thread acquires
+        // capture. The losing wndproc reenters SetCapture synchronously.
+        unsafe { SetCapture(other.0) };
+        assert_owner(other.0);
+        assert_eq!(PROBE.with(|p| p.losses.get()), before + 1);
+        assert!(PROBE.with(|p| p.ledger.first_pressed().is_none()));
+        send_button(owner.0, MouseButton::Right, false, [-50, 180]);
+        send_button(owner.0, MouseButton::Middle, false, [-50, 180]);
+        // Stale ups never release another window's capture.
+        assert_owner(other.0);
+        assert_eq!(PROBE.with(|p| p.losses.get()), before + 1);
+        // SAFETY: release the remaining capture on our own test thread.
+        unsafe { ReleaseCapture().unwrap() };
+        assert_owner(HWND::default());
+        PROBE.with(|p| p.owner.set(HWND::default()));
+        println!(
+            "native HWND capture: 20 ordered button chords, outside-coordinate synthetic ups, self/external transitions, final thread-owner release"
+        );
+    }
 
     #[test]
     fn nc_move_reports_the_owned_chord_and_cancel_clears_it() {
