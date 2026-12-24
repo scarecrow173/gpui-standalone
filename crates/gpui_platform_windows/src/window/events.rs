@@ -310,20 +310,40 @@ impl WindowsWindowInner {
         self.draw_window(handle, false)
     }
 
-    fn handle_close_msg(&self) -> Option<isize> {
-        if let Some(mut callback) = self.state.callbacks.should_close.take() {
-            let should_close = callback();
-            self.state.callbacks.should_close.set(Some(callback));
-            if !should_close {
-                return Some(0);
-            }
+    fn handle_close_msg(self: &Rc<Self>) -> Option<isize> {
+        // WM_CLOSE can reenter during an app update or the veto itself.
+        if self.state.close_pending.replace(true) {
+            return Some(0);
         }
 
-        // DefWindowProcW would destroy the HWND before GPUI processes the close.
-        // Leave native destruction to WindowsWindow::drop.
-        if let Some(callback) = self.state.callbacks.close.take() {
-            callback();
-        }
+        let window = Rc::downgrade(self);
+        self.resources
+            .executor
+            .spawn(async move {
+                let Some(window) = window.upgrade().filter(|window| window.is_registered()) else {
+                    return;
+                };
+                let callbacks = &window.state.callbacks;
+                if let Some(mut veto) = callbacks.should_close.take() {
+                    let approved = veto();
+                    // A decision can install a different handler for the next request.
+                    callbacks
+                        .should_close
+                        .set(callbacks.should_close.take().or(Some(veto)));
+                    if !approved {
+                        window.state.close_pending.set(false);
+                        return;
+                    }
+                }
+
+                // Keep approval pending until GPUI drops the window and destroys the HWND.
+                if window.is_registered()
+                    && let Some(close) = callbacks.close.take()
+                {
+                    close();
+                }
+            })
+            .detach();
         Some(0)
     }
 

@@ -162,6 +162,7 @@ struct WindowsWindowState {
     background_appearance: Cell<WindowBackgroundAppearance>,
     scale_factor: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+    close_pending: Cell<bool>,
 
     callbacks: Callbacks,
     frame_signal: Arc<PlatformFrameSignal>,
@@ -265,6 +266,7 @@ impl WindowsWindowState {
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
+            close_pending: Cell::new(false),
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
@@ -2602,6 +2604,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     mod capture_probe;
+    mod close;
     mod input;
     #[cfg(feature = "native-child-windows")]
     mod native_child_repaint;

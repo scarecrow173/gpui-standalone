@@ -7786,7 +7786,8 @@ impl Window {
     ) {
         let mut cx = self.to_async(cx);
         self.platform_window.on_should_close(Box::new(move || {
-            cx.update(|window, cx| f(window, cx)).unwrap_or(true)
+            // A failed update means the app could not authorize this close.
+            cx.update(|window, cx| f(window, cx)).unwrap_or(false)
         }))
     }
 
@@ -9058,6 +9059,19 @@ mod tests {
                 assert_eq!(window.focus_generation(), unfocused_generation);
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn close_requires_a_successful_veto_check(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| EmptyView);
+        let platform = cx.platform().expect_window(handle.into());
+        handle
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |_, _| true);
+                assert!(!platform.simulate_should_close());
+            })
+            .expect("window exists");
+        assert!(platform.simulate_should_close());
     }
 
     #[gpui::test]
