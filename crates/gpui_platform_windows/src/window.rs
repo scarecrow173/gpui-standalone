@@ -1528,6 +1528,8 @@ impl PlatformWindow for WindowsWindow {
             .draw(scene, self.state.background_appearance.get())
             .log_err();
         drop(renderer);
+        #[cfg(all(test, feature = "d3d11"))]
+        tests::frame_probe::record_draw(self.hwnd);
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.
@@ -2620,6 +2622,8 @@ mod tests {
     mod activation_probe;
     mod capture_probe;
     mod close;
+    #[cfg(feature = "d3d11")]
+    pub(super) mod frame_probe;
     mod input;
     #[cfg(feature = "native-child-windows")]
     mod native_child_repaint;

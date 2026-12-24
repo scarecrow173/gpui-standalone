@@ -2088,6 +2088,7 @@ impl Window {
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
+            let mut deferred_presentation = false;
             let mut frame_pacer = FramePacer::default();
             #[cfg(feature = "profiler")]
             let clock = clock.clone();
@@ -2104,34 +2105,34 @@ impl Window {
                     });
                     (foreground_turn, window_id)
                 };
-                // This must be checked before accessing App: if this request
-                // arrived re-entrantly while a draw is on this thread's stack
-                // (e.g. via a nested message pump in the Windows window
-                // procedure), drawing would nest draws, and even touching the
-                // App would panic on its already-mutable borrow. Request another
-                // frame without borrowing App: the platform may already have
-                // validated the paint region. Preserve force_render so the
-                // deferred frame still bypasses the view cache.
-                //
-                // Returning here skips `complete_frame`, which on Wayland would
-                // stall the window's frame callbacks (no `surface.commit()`) —
-                // but calling it would hit the App borrow panic above, and this
-                // branch is unreachable there in practice: only Windows pumps
-                // platform events (and thus requests frames) mid-draw.
-                if draw_in_progress() {
+                // Win32 may have validated the paint region already. Re-arm the
+                // frame source without borrowing App or consuming the frame slot.
+                let mut defer_frame = || {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    deferred_presentation |= request_frame_options.require_presentation;
                     invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, clock.now());
-                    return;
+                };
+                if draw_in_progress() {
+                    return defer_frame();
                 }
-                // Take the deferred flag first: `||` short-circuits, and leaving
-                // the flag set when this request already forces a render would
-                // force a second, redundant render on the next frame.
-                let force_render =
-                    mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
+                // A nested WM_PAINT can also arrive during an ordinary app
+                // read or update. Only a conflicting borrow warrants a retry.
+                #[cfg(target_os = "windows")]
+                let power_state = match cx.try_update(|app| {
+                    handle.update(app, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                }) {
+                    Ok(Ok(state)) => Some(state),
+                    Err(crate::AppAccessError::Borrowed { .. }) => return defer_frame(),
+                    Ok(Err(_))
+                    | Err(crate::AppAccessError::Released | crate::AppAccessError::Quitting) => {
+                        return;
+                    }
+                };
+                #[cfg(not(target_os = "windows"))]
                 let power_state = handle
                     .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
                     .with_context(|| {
@@ -2142,6 +2143,12 @@ impl Window {
                     })
                     .log_err();
 
+                // Consume both flags even when the current request also sets them.
+                let force_render =
+                    mem::take(&mut deferred_force_render) || request_frame_options.force_render;
+                let require_presentation = mem::take(&mut deferred_presentation)
+                    || request_frame_options.require_presentation;
+
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
                 let now = cx.background_executor().now();
@@ -2150,7 +2157,7 @@ impl Window {
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
-                    || request_frame_options.require_presentation
+                    || require_presentation
                     || needs_present.get()
                     || high_rate_input;
                 let has_frame_demand =
@@ -2159,8 +2166,7 @@ impl Window {
                 // A scene already built but not yet presented (for example,
                 // deferred while waiting for a drawable) bypasses throttling so
                 // it reaches the screen as soon as the platform can present it.
-                let should_throttle =
-                    !request_frame_options.require_presentation && !needs_present.get();
+                let should_throttle = !require_presentation && !needs_present.get();
                 let inactive_without_high_rate_input = should_throttle
                     && !request_frame_options.bypass_inactive_throttling
                     && !active.get()
@@ -2184,8 +2190,8 @@ impl Window {
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
                 if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
-                    // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
+                    deferred_presentation |= require_presentation;
                     // Deferred by throttling: ask demand-driven platforms to retry.
                     handle
                         .update(&mut cx, |_, window, _| {
@@ -2232,11 +2238,10 @@ impl Window {
                     return;
                 }
 
-                let pending_next_frame_callbacks = next_frame_callbacks.take();
-                if !pending_next_frame_callbacks.is_empty() {
+                if has_next_frame_callbacks {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in pending_next_frame_callbacks {
+                            for callback in next_frame_callbacks.take() {
                                 callback(window, cx);
                             }
                         })
@@ -2250,7 +2255,7 @@ impl Window {
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
-                let should_present = request_frame_options.require_presentation
+                let should_present = require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
@@ -9210,6 +9215,246 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn presentation_during_draw(cx: &mut TestAppContext, force_render: bool) {
+        struct Outer(Option<crate::TestWindow>, bool);
+        impl Render for Outer {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if let Some(target) = self.0.take() {
+                    assert!(super::draw_in_progress());
+                    assert!(target.simulate_frame_request(RequestFrameOptions {
+                        force_render: self.1,
+                        require_presentation: true,
+                        ..Default::default()
+                    }));
+                }
+                Empty
+            }
+        }
+        let target = cx.add_window(|_, _| EmptyView);
+        let platform = cx.platform().expect_window(target.into());
+        platform.simulate_active_status_change(true);
+        let tick = || assert!(platform.simulate_frame_request(RequestFrameOptions::default()));
+        tick();
+        let draws = platform.draw_count();
+        let calls = Rc::new(Cell::new(0));
+        target
+            .update(cx, |_, window, _| {
+                let calls = calls.clone();
+                window.on_next_frame(move |_, _| calls.set(calls.get() + 1));
+            })
+            .unwrap();
+        let nested = platform.clone();
+        cx.add_window(move |_, _| Outer(Some(nested), force_render));
+        assert_eq!((calls.get(), platform.draw_count()), (0, draws));
+        assert!(platform.frame_scheduled());
+        tick();
+        let first = (calls.get(), platform.draw_count() - draws);
+        tick();
+        let second = (calls.get(), platform.draw_count() - draws);
+        eprintln!(
+            "during draw force={force_render} require=true (callbacks, platform draws) first={first:?} second={second:?}"
+        );
+        assert_eq!(first, (1, 1));
+        assert_eq!(second, first);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_during_draw_present(cx: &mut TestAppContext) {
+        presentation_during_draw(cx, false);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_during_draw_forced(cx: &mut TestAppContext) {
+        presentation_during_draw(cx, true);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn nested_frame(
+        cx: &mut TestAppContext,
+        force_render: bool,
+        require_presentation: bool,
+        queued: bool,
+    ) {
+        struct CountRender(Rc<Cell<usize>>);
+        impl Render for CountRender {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                Empty
+            }
+        }
+        let renders = Rc::new(Cell::new(0));
+        let view = CountRender(renders.clone());
+        let handle = cx.add_window(move |_, _| view);
+        let platform = cx.platform().expect_window(handle.into());
+        platform.simulate_active_status_change(true);
+        let tick = || assert!(platform.simulate_frame_request(RequestFrameOptions::default()));
+        tick();
+        tick();
+        let control = (renders.get(), platform.draw_count());
+        assert!(platform.simulate_frame_request(RequestFrameOptions {
+            force_render,
+            require_presentation,
+            ..Default::default()
+        }));
+        tick();
+        let delta = (renders.get() - control.0, platform.draw_count() - control.1);
+        eprintln!("unborrowed control (renders, platform draws)={delta:?}");
+        assert_eq!(
+            delta,
+            (
+                usize::from(force_render),
+                usize::from(force_render || require_presentation)
+            )
+        );
+        let baseline = (renders.get(), platform.draw_count());
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        if queued {
+            handle
+                .update(cx, |_, window, _| {
+                    for id in [1, 2] {
+                        let calls = calls.clone();
+                        window.on_next_frame(move |_, _| calls.borrow_mut().push(id));
+                    }
+                })
+                .unwrap();
+        }
+        let observe = |phase| {
+            let state = (
+                calls.borrow().clone(),
+                renders.get() - baseline.0,
+                platform.draw_count() - baseline.1,
+            );
+            eprintln!(
+                "{phase}: (callbacks, renders, platform draws)={state:?} scheduled={} wakes={}",
+                platform.frame_scheduled(),
+                platform.frame_wake_count()
+            );
+            state
+        };
+        observe("before");
+        cx.update(|_| {
+            assert!(platform.simulate_frame_request(RequestFrameOptions {
+                force_render,
+                require_presentation,
+                ..Default::default()
+            }));
+            assert_eq!(observe("borrowed"), (vec![], 0, 0));
+        });
+        let retry = platform.frame_scheduled();
+        tick();
+        let first = observe("clean tick 1");
+        tick();
+        let second = observe("clean tick 2");
+        let expected = (
+            if queued { vec![1, 2] } else { vec![] },
+            usize::from(force_render),
+            usize::from(force_render || require_presentation),
+        );
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+        assert!(retry);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_coalesces_before_throttling(cx: &mut TestAppContext) {
+        let handle = cx
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    inactive_frame_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .unwrap();
+        let platform = cx.platform().expect_window(handle.into());
+        platform.simulate_active_status_change(false);
+        let tick = || assert!(platform.simulate_frame_request(RequestFrameOptions::default()));
+        tick();
+        let baseline = platform.draw_count();
+        cx.update(|_| {
+            for (force_render, require_presentation) in
+                [(true, false), (false, true), (false, false)]
+            {
+                assert!(platform.simulate_frame_request(RequestFrameOptions {
+                    force_render,
+                    require_presentation,
+                    ..Default::default()
+                }));
+            }
+            assert_eq!(platform.draw_count(), baseline);
+        });
+        assert!(platform.frame_scheduled());
+        tick();
+        assert_eq!(platform.draw_count(), baseline + 1);
+        tick();
+        assert_eq!(platform.draw_count(), baseline + 1);
+        assert!(!platform.frame_scheduled());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_callbacks_queue_for_next_tick(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| EmptyView);
+        let platform = cx.platform().expect_window(handle.into());
+        platform.simulate_active_status_change(true);
+        let tick = || assert!(platform.simulate_frame_request(RequestFrameOptions::default()));
+        tick();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        handle
+            .update(cx, |_, window, _| {
+                let first = calls.clone();
+                window.on_next_frame(move |window, _| {
+                    first.borrow_mut().push(1);
+                    window.on_next_frame(move |_, _| first.borrow_mut().push(3));
+                });
+                let second = calls.clone();
+                window.on_next_frame(move |_, _| second.borrow_mut().push(2));
+            })
+            .unwrap();
+        cx.update(|_| {
+            tick();
+            tick();
+            assert!(calls.borrow().is_empty());
+        });
+        tick();
+        assert_eq!(*calls.borrow(), [1, 2]);
+        assert!(platform.frame_scheduled());
+        tick();
+        assert_eq!(*calls.borrow(), [1, 2, 3]);
+        tick();
+        assert_eq!(*calls.borrow(), [1, 2, 3]);
+        assert!(!platform.frame_scheduled());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_callbacks(cx: &mut TestAppContext) {
+        nested_frame(cx, false, false, true);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_force(cx: &mut TestAppContext) {
+        nested_frame(cx, true, false, false);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_presentation(cx: &mut TestAppContext) {
+        nested_frame(cx, false, true, false);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_combined(cx: &mut TestAppContext) {
+        nested_frame(cx, true, true, true);
     }
 
     #[gpui::test]
