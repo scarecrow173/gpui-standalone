@@ -556,7 +556,6 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        self.state.pending_caption_cancel.set(None);
         if acquire_capture(handle) {
             self.state.capture_buttons.press(button);
         }
@@ -619,7 +618,6 @@ impl WindowsWindowInner {
         }
 
         let press = if button == MouseButton::Left {
-            self.state.pending_caption_cancel.set(None);
             self.state.caption_button_press.take()
         } else {
             CaptionButtonPress::Idle
@@ -1325,27 +1323,33 @@ impl WindowsWindowInner {
         if new_capture == handle && unsafe { GetCapture() } == handle {
             return None;
         }
-        self.state.capture_buttons.clear();
-        if !self.state.caption_button_press.take().is_held() {
-            return None;
+        let client = self.state.capture_buttons.clear();
+        let caption = self.state.caption_button_press.take().is_held();
+        if (client || caption)
+            && let Some(mut notify) = self.state.callbacks.mouse_capture_lost.take()
+        {
+            notify();
+            self.state.callbacks.mouse_capture_lost.set(Some(notify));
         }
 
-        // This runs in the window procedure, so the update waits for the
-        // executor. A listener may still own the input callback at this point.
-        let window = Rc::downgrade(self);
-        let cancel = self.resources.executor.spawn(async move {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            // An off-window release can still click a captured hitbox (gpui#615).
-            window.dispatch_mouse_up(
-                MouseButton::Left,
-                point(px(-1.), px(-1.)),
-                window.state.click_state.current_count.get(),
-            );
-            window.handle_mouse_leave_msg(handle);
-        });
-        self.state.pending_caption_cancel.set(Some(cancel));
+        // Mouse leave dispatches input. Wait for the current callback to
+        // return, and don't reset hover during a new press.
+        if caption && self.state.hovered.get() {
+            let window = Rc::downgrade(self);
+            self.resources
+                .executor
+                .spawn(async move {
+                    if let Some(window) = window.upgrade()
+                        && window.is_registered()
+                        && window.state.hovered.get()
+                        && window.state.capture_buttons.is_empty()
+                        && !window.state.caption_button_press.get().is_held()
+                    {
+                        window.handle_mouse_leave_msg(handle);
+                    }
+                })
+                .detach();
+        }
         None
     }
 
@@ -1356,7 +1360,6 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        self.state.pending_caption_cancel.set(None);
         // Only app-drawn caption buttons are ours to end. With the OS title bar
         // `DefWindowProc` owns the press, its capture and the action.
         let captured = if button == MouseButton::Left

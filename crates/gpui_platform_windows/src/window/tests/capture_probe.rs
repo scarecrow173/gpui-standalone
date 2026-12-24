@@ -3,7 +3,8 @@ use crate::WindowsPlatform;
 use anyhow::{Result, ensure};
 use gpui::{
     AppContext, Context, IntoElement, MouseButton, MouseCaptureLostEvent, MouseDownEvent,
-    MouseUpEvent, NavigationDirection, Render, Window, WindowBounds, WindowOptions, canvas,
+    MouseExitEvent, MouseUpEvent, NavigationDirection, Render, Window, WindowBounds, WindowOptions,
+    canvas,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -24,20 +25,33 @@ enum Event {
 #[derive(Clone, Default)]
 struct Listener {
     events: Rc<RefCell<Vec<Event>>>,
+    exits: Rc<Cell<usize>>,
+    transfer_on_down: Rc<Cell<Option<HWND>>>,
     transfer_on_up: Rc<Cell<Option<HWND>>>,
 }
 
 impl Render for Listener {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let events = self.events.clone();
+        let exits = self.exits.clone();
+        let transfer_on_down = self.transfer_on_down.clone();
         let transfer_on_up = self.transfer_on_up.clone();
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+                    if phase.capture() {
+                        exits.set(exits.get() + 1);
+                    }
+                });
                 let downs = events.clone();
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
                     if phase.capture() {
                         downs.borrow_mut().push(Event::Down(e.button));
+                        if let Some(target) = transfer_on_down.take() {
+                            // SAFETY: Transfer between our live windows during GPUI input dispatch.
+                            unsafe { SetCapture(target) };
+                        }
                     }
                 });
                 let ups = events.clone();
@@ -331,6 +345,147 @@ fn caption_release_rechecks_owner_after_callback() -> Result<()> {
         listener.transfer_on_up.set(Some(b));
         send(a, WM_LBUTTONUP, 0, OUTSIDE);
         ensure!(listener.transfer_on_up.get().is_none() && owner() == b);
+        Ok(())
+    })
+}
+
+fn transfer_loss(message: u32, flags: usize) -> Result<()> {
+    probe(async move |cx, a, b, listener| {
+        if message == WM_NCLBUTTONDOWN {
+            send(a, WM_NCMOUSEMOVE, flags, INSIDE);
+        }
+        send(a, message, flags, INSIDE);
+        ensure!(owner() == a && *listener.events.borrow() == [Event::Down(MouseButton::Left)]);
+        // SAFETY: Transfer to another hidden test window on this UI thread.
+        unsafe { SetCapture(b) };
+        ensure!(owner() == b, "capture transfer not observed");
+        // SAFETY: B owns this thread's capture. No release message is sent to A.
+        unsafe { ReleaseCapture()? };
+        ensure!(owner().is_invalid());
+        ensure!(listener.exits.get() == 0, "mouse leave reentered input");
+        cx.spawn(async |_| ()).await;
+        if message == WM_NCLBUTTONDOWN {
+            ensure!(listener.exits.get() > 0, "caption hover was not cleared");
+        }
+        eprintln!(
+            "acquired=true transferred=true after foreground barrier: {:?}",
+            listener.events.borrow()
+        );
+        ensure!(*listener.events.borrow() == [Event::Down(MouseButton::Left), Event::Lost]);
+        send(a, WM_CAPTURECHANGED, 0, 0);
+        send(a, WM_MOUSEMOVE, 0, OUTSIDE);
+        cx.spawn(async |_| ()).await;
+        let events = listener.events.take();
+        eprintln!("after next input: {events:?}");
+        ensure!(
+            events == [Event::Down(MouseButton::Left), Event::Lost],
+            "expected one terminal loss and no mouse up"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "native capture probe; run alone on an idle desktop"]
+fn client_transfer_loss() -> Result<()> {
+    transfer_loss(WM_LBUTTONDOWN, 1)
+}
+
+#[test]
+#[ignore = "native capture probe; run alone on an idle desktop"]
+fn caption_transfer_loss() -> Result<()> {
+    transfer_loss(WM_NCLBUTTONDOWN, HTCLOSE as usize)
+}
+
+#[test]
+#[ignore = "native capture probe; run alone on an idle desktop"]
+fn mixed_capture_loss_is_terminal_once() -> Result<()> {
+    probe(async |cx, a, b, listener| {
+        send(a, WM_RBUTTONDOWN, 2, INSIDE);
+        send(a, WM_MBUTTONDOWN, 18, INSIDE);
+        send(a, WM_NCLBUTTONDOWN, HTCLOSE as usize, INSIDE);
+        ensure!(owner() == a);
+        send(a, WM_CAPTURECHANGED, 0, a.0 as isize);
+        ensure!(owner() == a);
+        // SAFETY: B is another hidden window owned by the calling thread.
+        unsafe { SetCapture(b) };
+        ensure!(owner() == b);
+        send(a, WM_CANCELMODE, 0, 0);
+        ensure!(owner() == b);
+        // SAFETY: B still owns the current UI thread's capture.
+        unsafe { ReleaseCapture()? };
+        cx.spawn(async |_| ()).await;
+        send(a, WM_CAPTURECHANGED, 0, b.0 as isize);
+        cx.spawn(async |_| ()).await;
+        ensure!(
+            listener.events.take()
+                == [
+                    Event::Down(MouseButton::Right),
+                    Event::Down(MouseButton::Middle),
+                    Event::Down(MouseButton::Left),
+                    Event::Lost,
+                ]
+        );
+        idle_desktop(a, b)?;
+        send(a, WM_NCLBUTTONDOWN, HTCLOSE as usize, INSIDE);
+        ensure!(owner() == a);
+        send(a, WM_NCLBUTTONUP, HTCLIENT as usize, OUTSIDE);
+        ensure!(owner().is_invalid());
+        cx.spawn(async |_| ()).await;
+        ensure!(
+            listener.events.take()
+                == [Event::Down(MouseButton::Left), Event::Up(MouseButton::Left)]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "native capture probe; run alone on an idle desktop"]
+fn nested_transfer_precedes_immediate_next_press() -> Result<()> {
+    probe(async |cx, a, b, listener| {
+        send(a, WM_NCMOUSEMOVE, HTCLOSE as usize, INSIDE);
+        listener.transfer_on_down.set(Some(b));
+        send(a, WM_NCLBUTTONDOWN, HTCLOSE as usize, INSIDE);
+        ensure!(owner() == b && *listener.events.borrow() == [Event::Down(MouseButton::Left)]);
+        send(a, WM_RBUTTONDOWN, 2, INSIDE);
+        ensure!(owner() == a);
+        ensure!(
+            *listener.events.borrow()
+                == [
+                    Event::Down(MouseButton::Left),
+                    Event::Lost,
+                    Event::Down(MouseButton::Right)
+                ]
+        );
+        cx.spawn(async |_| ()).await;
+        ensure!(owner() == a);
+        send(a, WM_RBUTTONUP, 0, OUTSIDE);
+        ensure!(owner().is_invalid());
+        cx.spawn(async |_| ()).await;
+        ensure!(
+            listener.events.take()
+                == [
+                    Event::Down(MouseButton::Left),
+                    Event::Lost,
+                    Event::Down(MouseButton::Right),
+                    Event::Up(MouseButton::Right)
+                ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "native capture probe; run alone on an idle desktop"]
+fn cancel_mode_releases_client_capture() -> Result<()> {
+    probe(async |cx, a, _, listener| {
+        send(a, WM_LBUTTONDOWN, 1, INSIDE);
+        ensure!(owner() == a);
+        send(a, WM_CANCELMODE, 0, 0);
+        ensure!(owner().is_invalid());
+        cx.spawn(async |_| ()).await;
+        ensure!(listener.events.take() == [Event::Down(MouseButton::Left), Event::Lost]);
         Ok(())
     })
 }

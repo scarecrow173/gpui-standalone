@@ -193,7 +193,6 @@ struct WindowsWindowState {
     resizing_cursor: Cell<bool>,
     capture_buttons: CaptureButtons,
     caption_button_press: Cell<CaptionButtonPress>,
-    pending_caption_cancel: Cell<Option<Task<()>>>,
 
     display: Cell<WindowsDisplay>,
     /// An explicit placement or a restore is already sized for the destination.
@@ -284,7 +283,6 @@ impl WindowsWindowState {
             resizing_cursor: Cell::new(false),
             capture_buttons: CaptureButtons::default(),
             caption_button_press: Cell::new(caption_button_press),
-            pending_caption_cancel: Cell::new(None),
             display: Cell::new(display),
             pending_dpi_change_frame: Cell::new(None),
             pending_show: Cell::new(None),
@@ -805,6 +803,7 @@ impl WindowsWindowInner {
 struct Callbacks {
     request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
+    mouse_capture_lost: Cell<Option<Box<dyn FnMut()>>>,
     active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
     visibility_change: Cell<Option<Box<dyn FnMut(WindowVisibility)>>>,
     hovered_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -1437,6 +1436,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.callbacks.input.set(Some(callback));
     }
 
+    fn on_mouse_capture_lost(&self, callback: Box<dyn FnMut()>) {
+        self.state.callbacks.mouse_capture_lost.set(Some(callback));
+    }
+
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.inner
             .state
@@ -1971,8 +1974,8 @@ impl CaptureButtons {
         self.0.get() == 0
     }
 
-    fn clear(&self) {
-        self.0.set(0);
+    fn clear(&self) -> bool {
+        self.0.replace(0) != 0
     }
 }
 
@@ -3615,7 +3618,7 @@ mod tests {
     }
 
     #[test]
-    fn caption_capture_loss_balances_mouse_down() -> anyhow::Result<()> {
+    fn caption_capture_loss_notifies_without_mouse_up() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput};
         use std::rc::Rc;
         use windows::Win32::{
@@ -3630,9 +3633,14 @@ mod tests {
 
         let mut counts = Vec::new();
         for (propagate, next_press) in [(true, false), (false, false), (true, true)] {
-            let (captured, released, releases) =
+            let (captured, released, losses, releases) =
                 with_custom_title_bar(move |_, hwnd, _, platform| {
                     let inner = platform.window_for_test(hwnd).unwrap();
+                    let losses = Rc::new(Cell::new(0));
+                    inner.state.callbacks.mouse_capture_lost.set(Some(Box::new({
+                        let losses = losses.clone();
+                        move || losses.set(losses.get() + 1)
+                    })));
                     let releases = Rc::new(Cell::new(0));
                     inner.state.callbacks.input.set(Some(Box::new({
                         let releases = releases.clone();
@@ -3663,13 +3671,14 @@ mod tests {
                             SendMessageW(hwnd, WM_LBUTTONDOWN, None, None);
                             ReleaseCapture().unwrap();
                         }
-                        (captured, released, releases)
+                        (captured, released, losses, releases)
                     }
                 })?;
             assert!(captured && released);
-            counts.push(releases.get());
+            counts.push((losses.get(), releases.get()));
         }
-        assert_eq!(counts, [1, 1, 0]);
+        // The immediate next press also loses capture independently.
+        assert_eq!(counts, [(1, 0), (1, 0), (2, 0)]);
         Ok(())
     }
 
