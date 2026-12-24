@@ -36,6 +36,29 @@ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 #[cfg(feature = "native-child-windows")]
 const NATIVE_CHILD_TIMER_ID: usize = 2;
 
+// Repeated iconic notifications must not replace the one live callback with None.
+fn stash_while_minimized<T>(live: &Cell<Option<T>>, saved: &Cell<Option<T>>) {
+    if let Some(callback) = live.take() {
+        saved.set(Some(callback));
+    }
+}
+
+#[cfg(test)]
+mod minimize_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_minimize_preserves_callback_for_restore() {
+        let live = Cell::new(Some(13));
+        let stash = Cell::new(None);
+        stash_while_minimized(&live, &stash);
+        stash_while_minimized(&live, &stash);
+        assert_eq!(live.take(), None);
+        assert_eq!(stash.take(), Some(13));
+        assert_eq!(stash.take(), None);
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -233,9 +256,10 @@ impl WindowsWindowInner {
 
         // Iconic windows have no usable drawable size.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+            stash_while_minimized(
+                &self.state.callbacks.request_frame,
+                &self.state.restore_from_minimized,
+            );
             return Some(0);
         }
 

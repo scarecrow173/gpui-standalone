@@ -49,6 +49,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_windows: Preserve the frame callback across duplicate minimized notifications.
 - gpui_platform_windows: Resize the renderer to the restored client extent even if the normal rectangle changed while minimized.
 - gpui_platform_windows: Coalesce native close requests and evaluate the close veto outside the window procedure; failed evaluation leaves the window open.
 - gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))
