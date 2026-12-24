@@ -36,6 +36,37 @@ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 #[cfg(feature = "native-child-windows")]
 const NATIVE_CHILD_TIMER_ID: usize = 2;
 
+// Client-area buttons that acquired this HWND's capture, not global key state.
+#[derive(Default)]
+pub(crate) struct CaptureButtons(Cell<u8>);
+
+impl CaptureButtons {
+    fn bit(button: MouseButton) -> u8 {
+        match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+            MouseButton::Navigate(NavigationDirection::Back) => 8,
+            MouseButton::Navigate(NavigationDirection::Forward) => 16,
+        }
+    }
+
+    fn press(&self, button: MouseButton) {
+        self.0.set(self.0.get() | Self::bit(button));
+    }
+
+    fn release_last(&self, button: MouseButton) -> bool {
+        let old = self.0.get();
+        let next = old & !Self::bit(button);
+        self.0.set(next);
+        old != 0 && next == 0
+    }
+
+    fn clear(&self) -> bool {
+        self.0.replace(0) != 0
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -113,6 +144,10 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_CAPTURECHANGED => {
+                self.state.capture_buttons.clear();
+                Some(0)
+            }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -500,6 +535,8 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.state.capture_buttons.press(button);
+        // SAFETY: handle is the current window on its owning thread.
         unsafe { SetCapture(handle) };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -526,11 +563,15 @@ impl WindowsWindowInner {
 
     fn handle_mouse_up_msg(
         &self,
-        _handle: HWND,
+        handle: HWND,
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        unsafe { ReleaseCapture().log_err() };
+        // ReleaseCapture notifies synchronously; clear our button ledger first.
+        // SAFETY: GetCapture/ReleaseCapture operate on this UI thread.
+        if self.state.capture_buttons.release_last(button) && unsafe { GetCapture() } == handle {
+            unsafe { ReleaseCapture().log_err() };
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -1882,5 +1923,28 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn capture_lasts_until_every_owned_button_is_up() {
+        let buttons = CaptureButtons::default();
+        for first in MouseButton::all() {
+            for second in MouseButton::all().into_iter().filter(|b| *b != first) {
+                buttons.press(first);
+                buttons.press(second);
+                assert!(!buttons.release_last(first));
+                assert!(!buttons.release_last(first));
+                assert!(buttons.release_last(second));
+            }
+        }
+        buttons.press(MouseButton::Left);
+        assert!(buttons.clear());
+        assert!(!buttons.clear());
+        assert!(!buttons.release_last(MouseButton::Left));
     }
 }

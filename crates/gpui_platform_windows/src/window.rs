@@ -77,6 +77,7 @@ pub struct WindowsWindowState {
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
 
+    pub(crate) capture_buttons: CaptureButtons,
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
@@ -183,6 +184,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            capture_buttons: CaptureButtons::default(),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
