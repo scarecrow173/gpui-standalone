@@ -148,34 +148,19 @@ impl CaptureButtons {
     }
 }
 
-/// Drain only outstanding invalidation on native children owned by this UI
-/// thread. The parent's busy frame pump must not starve a child's WM_PAINT;
-/// external plugin threads/processes retain their own pump and are never
-/// called synchronously from this one.
-#[cfg(feature = "native-child-windows")]
-fn flush_dirty_native_children(parent: HWND) {
-    use windows::Win32::System::Threading::GetCurrentThreadId;
-    unsafe extern "system" fn visit(child: HWND, parent: LPARAM) -> windows::core::BOOL {
-        let parent = HWND(parent.0 as *mut core::ffi::c_void);
-        unsafe {
-            if GetAncestor(child, GA_PARENT) == parent
-                && GetWindowThreadProcessId(child, None) == GetCurrentThreadId()
-                && IsWindowVisible(child).as_bool()
-                && GetUpdateRect(child, None, false).as_bool()
-            {
-                // This does not invalidate a clean window. The window's own
-                // paint procedure performs BeginPaint / EndPaint as usual.
-                let _ = UpdateWindow(child);
-            }
-        }
-        windows::core::BOOL(1)
-    }
-    unsafe {
-        if GetWindow(parent, GW_CHILD).is_ok() {
-            let _ = EnumChildWindows(Some(parent), Some(visit), LPARAM(parent.0 as isize));
-        }
-    }
+/// Complete only GPUI's own frame. Win32's default ValidateRect propagation
+/// can clear a child's update region without delivering WM_PAINT when the
+/// parent has no WS_CLIPCHILDREN. Leave native HWND painting to its owner
+/// message pump; never enter a plugin's paint procedure from a GPUI draw.
+fn validate_parent_frame(parent: HWND) {
+    unsafe { RedrawWindow(Some(parent), None, None, RDW_VALIDATE | RDW_NOCHILDREN) }
+        .ok()
+        .log_err();
 }
+
+#[cfg(all(test, feature = "native-child-windows"))]
+#[path = "native_child_repaint_tests.rs"]
+mod native_child_repaint_tests;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -1625,7 +1610,7 @@ impl WindowsWindowInner {
             // re-invalidates every window on each vsync (see
             // `begin_vsync_thread`), so the deferred frame still gets drawn,
             // at most one vsync late.
-            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            validate_parent_frame(handle);
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
@@ -1661,10 +1646,7 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
-        // No App or renderer borrow is held across the child's window proc.
-        #[cfg(feature = "native-child-windows")]
-        flush_dirty_native_children(handle);
+        validate_parent_frame(handle);
 
         Some(0)
     }
