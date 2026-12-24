@@ -2198,6 +2198,7 @@ impl Window {
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
+            let mut deferred_presentation = false;
             let mut frame_pacer = FramePacer::default();
             move |request_frame_options| {
                 #[cfg(feature = "profiler")]
@@ -2227,7 +2228,18 @@ impl Window {
                 // but calling it would hit the App borrow panic above, and this
                 // branch is unreachable there in practice: only Windows pumps
                 // platform events (and thus requests frames) mid-draw.
-                if draw_in_progress() {
+                // A Windows modal message pump can also deliver WM_PAINT from
+                // an ordinary App update (not just from within draw). Wait for
+                // its next vsync instead of partially consuming this request.
+                #[cfg(target_os = "windows")]
+                let app_busy = cx
+                    .app
+                    .upgrade()
+                    .is_some_and(|app| app.try_borrow_mut().is_err());
+                #[cfg(not(target_os = "windows"))]
+                let app_busy = false;
+                if draw_in_progress() || app_busy {
+                    deferred_presentation |= request_frame_options.require_presentation;
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
                     #[cfg(feature = "profiler")]
@@ -2237,6 +2249,8 @@ impl Window {
                 // Take the deferred flag first: `||` short-circuits, and leaving
                 // the flag set when this request already forces a render would
                 // force a second, redundant render on the next frame.
+                let require_presentation = mem::take(&mut deferred_presentation)
+                    || request_frame_options.require_presentation;
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
@@ -2257,13 +2271,13 @@ impl Window {
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
-                    || request_frame_options.require_presentation
+                    || require_presentation
                     || needs_present.get()
                     || high_rate_input;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
-                let should_throttle = !request_frame_options.require_presentation;
+                let should_throttle = !require_presentation;
                 let inactive_without_high_rate_input =
                     should_throttle && !active.get() && !high_rate_input;
                 let (thermal_state, power_mode) =
@@ -2334,11 +2348,11 @@ impl Window {
                     return;
                 }
 
-                let pending_next_frame_callbacks = next_frame_callbacks.take();
-                if !pending_next_frame_callbacks.is_empty() {
+                if has_next_frame_callbacks {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in pending_next_frame_callbacks {
+                            // Only consume callbacks once the target update has been acquired.
+                            for callback in next_frame_callbacks.take() {
                                 callback(window, cx);
                             }
                         })
@@ -2352,7 +2366,7 @@ impl Window {
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
-                let needs_present = request_frame_options.require_presentation
+                let needs_present = require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
