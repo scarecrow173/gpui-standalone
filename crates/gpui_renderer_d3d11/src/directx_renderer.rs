@@ -1243,6 +1243,93 @@ impl DirectComposition {
     }
 }
 
+/// Query the effective native window region. Default rectangles avoid all
+/// allocations. A complex region must preserve its gaps, not use its bounding box.
+#[cfg(feature = "native-child-windows")]
+fn append_child_holes(
+    hwnd: HWND,
+    bounds: child_partition::Rect,
+    holes: &mut Vec<child_partition::Rect>,
+) -> Result<()> {
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::*,
+        UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_LAYOUTRTL},
+    };
+    let mut box_rect = RECT::default();
+    let kind = unsafe { GetWindowRgnBox(hwnd, &mut box_rect) };
+    // Win32 reports ERROR for an ordinary HWND without an explicit region.
+    if kind == RGN_ERROR {
+        holes.push(bounds);
+        return Ok(());
+    }
+    if kind == NULLREGION {
+        return Ok(());
+    }
+    let rtl = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYOUTRTL.0 != 0;
+    let mut append = |r: RECT| {
+        holes.extend(child_partition::region_hole(
+            bounds,
+            (r.left, r.top, r.right, r.bottom),
+            rtl,
+        ));
+    };
+    if kind == SIMPLEREGION {
+        append(box_rect);
+        return Ok(());
+    }
+    struct OwnedRegion(HRGN);
+    impl Drop for OwnedRegion {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+    let region = OwnedRegion(unsafe { CreateRectRgn(0, 0, 0, 0) });
+    anyhow::ensure!(
+        !region.0.is_invalid(),
+        "could not allocate child window region"
+    );
+    match unsafe { GetWindowRgn(hwnd, region.0) } {
+        NULLREGION => return Ok(()),
+        SIMPLEREGION | COMPLEXREGION => (),
+        _ => {
+            holes.push(bounds);
+            return Ok(());
+        }
+    }
+    let size = unsafe { GetRegionData(region.0, 0, None) };
+    let header_bytes = size_of::<RGNDATAHEADER>();
+    anyhow::ensure!(size as usize >= header_bytes, "invalid child region size");
+    // RGNDATAHEADER and RECT consist entirely of native 32-bit integers.
+    // Back with aligned storage; use slice bounds for every variable-length read.
+    let mut words = Vec::<u32>::new();
+    let count = (size as usize).div_ceil(size_of::<u32>());
+    words.try_reserve_exact(count)?;
+    words.resize(count, 0);
+    let read = unsafe { GetRegionData(region.0, size, Some(words.as_mut_ptr().cast())) };
+    anyhow::ensure!(
+        read == size && words[0] as usize == header_bytes && words[1] == RDH_RECTANGLES,
+        "invalid child region header"
+    );
+    let header_words = header_bytes / 4;
+    let rect_count = words[2] as usize;
+    anyhow::ensure!(
+        rect_count <= (read as usize - header_bytes) / size_of::<RECT>(),
+        "incomplete child region"
+    );
+    for rect in words[header_words..][..rect_count * 4].chunks_exact(4) {
+        append(RECT {
+            left: rect[0] as i32,
+            top: rect[1] as i32,
+            right: rect[2] as i32,
+            bottom: rect[3] as i32,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native-child-windows")]
 impl DirectComposition {
     fn sync_children(&mut self, parent: HWND, swap_chain: &IDXGISwapChain1) -> Result<()> {
@@ -1306,7 +1393,7 @@ impl DirectComposition {
                 ScreenToClient(parent, &mut upper).ok()?;
                 ScreenToClient(parent, &mut lower).ok()?;
             }
-            holes.push((upper.x, upper.y, lower.x, lower.y));
+            append_child_holes(child, (upper.x, upper.y, lower.x, lower.y), &mut holes)?;
         }
         let next = child_partition::visible_area(
             (client.left, client.top, client.right, client.bottom),
