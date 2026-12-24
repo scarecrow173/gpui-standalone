@@ -2516,26 +2516,30 @@ impl Window {
                     .log_err();
             }
         }));
+        #[cfg(target_os = "windows")]
+        let cx_for_activation_queue = cx.pending_activations.clone();
+        #[cfg(target_os = "windows")]
+        platform_window.on_active_status_change(Box::new({
+            let cx = cx.to_async();
+            let pending = cx_for_activation_queue;
+            move |active| {
+                // The native callback may reenter a mutable App update. Enqueue
+                // without borrowing App, preserving order across both windows.
+                let schedule = pending.borrow().is_empty();
+                pending.borrow_mut().push_back((handle, active));
+                if schedule {
+                    cx.spawn(async move |cx| Window::drain_activations(cx))
+                        .detach();
+                }
+            }
+        }));
+        #[cfg(not(target_os = "windows"))]
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.active.set(active);
-                        if active && let Some(tabs) = window.platform_window.tabbed_windows() {
-                            SystemWindowTabController::sync_tab_group(cx, tabs);
-                        }
-                        window.modifiers = window.platform_window.modifiers();
-                        window.capslock = window.platform_window.capslock();
-                        window
-                            .activation_observers
-                            .clone()
-                            .retain(|callback| callback(window, cx));
-
-                        window.bounds_changed(cx);
-                        window.refresh();
-
-                        SystemWindowTabController::update_last_active(cx, window.handle.id);
+                        window.apply_activation(active, cx);
                     })
                     .with_context(|| {
                         format!(
@@ -2579,11 +2583,45 @@ impl Window {
                     .log_err();
             }
         }));
+        // Transfer may be nested inside another input callback or a mutable
+        // App update. Flag it without borrowing App. The next input drains it
+        // first if it wins the race with the foreground task.
+        let capture_lost = Rc::new(Cell::new(false));
+        platform_window.on_mouse_capture_lost(Box::new({
+            let pending = capture_lost.clone();
+            let cx = cx.to_async();
+            move || {
+                if !pending.replace(true) {
+                    let pending = pending.clone();
+                    cx.spawn(async move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if pending.replace(false) {
+                                window.dispatch_event(
+                                    PlatformInput::MouseCaptureLost(crate::MouseCaptureLostEvent),
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }));
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
+                #[cfg(target_os = "windows")]
+                Window::drain_activations(&mut cx);
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        if capture_lost.replace(false) {
+                            window.dispatch_event(
+                                PlatformInput::MouseCaptureLost(crate::MouseCaptureLostEvent),
+                                cx,
+                            );
+                        }
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -3469,6 +3507,40 @@ impl Window {
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
+    }
+
+    #[cfg(target_os = "windows")]
+    fn drain_activations(cx: &mut crate::AsyncApp) {
+        let Some(app) = cx.app.upgrade() else { return };
+        let Ok(mut app) = app.try_borrow_mut() else {
+            return;
+        };
+        // Drop the RefCell guard before observer callbacks; activation can
+        // synchronously cause another event to be appended by the platform.
+        app.update(|app| {
+            loop {
+                let next = app.pending_activations.borrow_mut().pop_front();
+                let Some((handle, active)) = next else { break };
+                let _ = handle.update(app, |_, window, cx| window.apply_activation(active, cx));
+            }
+        });
+    }
+
+    fn apply_activation(&mut self, active: bool, cx: &mut App) {
+        self.active.set(active);
+        if active && let Some(tabs) = self.platform_window.tabbed_windows() {
+            SystemWindowTabController::sync_tab_group(cx, tabs);
+        }
+        self.modifiers = self.platform_window.modifiers();
+        self.capslock = self.platform_window.capslock();
+        self.activation_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+
+        self.bounds_changed(cx);
+        self.refresh();
+
+        SystemWindowTabController::update_last_active(cx, self.handle.id);
     }
 
     fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
@@ -6737,7 +6809,9 @@ impl Window {
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
-            PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::MouseCaptureLost(_) => event,
         };
 
         if let Some(any_mouse_event) = event.mouse_event() {
@@ -6953,7 +7027,7 @@ impl Window {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
-        if self.is_inspector_picking(cx) {
+        if self.is_inspector_picking(cx) && !event.is::<crate::MouseCaptureLostEvent>() {
             self.reset_cursor_style(cx);
             self.handle_inspector_mouse_event(event, cx);
             // When inspector is picking, all other mouse handling is skipped.
@@ -6990,16 +7064,16 @@ impl Window {
                 // If this was a mouse move event, redraw the window so that the
                 // active drag can follow the mouse cursor.
                 self.refresh();
-            } else if event.is::<MouseUpEvent>() {
-                // If this was a mouse up event, cancel the active drag and redraw
+            } else if event.is::<MouseUpEvent>() || event.is::<crate::MouseCaptureLostEvent>() {
+                // On release or involuntary capture loss, cancel the active drag and redraw
                 // the window.
                 cx.active_drag = None;
                 self.refresh();
             }
         }
 
-        // Auto-release pointer capture on mouse up
-        if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
+        // Run after handlers so the original owner can roll back before release.
+        if event.is::<MouseUpEvent>() || event.is::<crate::MouseCaptureLostEvent>() {
             self.captured_hitbox = None;
         }
 
@@ -11778,6 +11852,46 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    #[gpui::test]
+    fn capture_loss_releases_hitbox_without_clicking_or_resurrecting_drag(cx: &mut TestAppContext) {
+        struct Draggable;
+        impl Render for Draggable {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("drag")
+                    .size_full()
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+            }
+        }
+        let handle = cx.add_window(|_, _| Draggable);
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.hovered.set(true);
+            w.active.set(true);
+            w.draw(cx).clear(cx);
+            let down = MouseDownEvent {
+                position: point(px(5.), px(10.)),
+                ..Default::default()
+            };
+            let moved = MouseMoveEvent {
+                position: point(px(32.), px(10.)),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            };
+            w.dispatch_event(down.clone().to_platform_input(), cx);
+            w.capture_pointer(super::HitboxId(123));
+            w.dispatch_event(crate::MouseCaptureLostEvent.to_platform_input(), cx);
+            assert!(w.captured_hitbox().is_none());
+            w.dispatch_event(moved.clone().to_platform_input(), cx);
+            assert!(!cx.has_active_drag(), "cancelled press cannot start a drag");
+            w.dispatch_event(down.to_platform_input(), cx);
+            w.dispatch_event(moved.to_platform_input(), cx);
+            assert!(cx.has_active_drag(), "independent next gesture works");
+            w.dispatch_event(crate::MouseCaptureLostEvent.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
     }
 
     #[gpui::test]
