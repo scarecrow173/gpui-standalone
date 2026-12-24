@@ -1933,7 +1933,7 @@ fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod capture_tests {
-    use super::*;
+    use super::{CaptureButtons, MouseButton};
 
     #[test]
     fn capture_lasts_until_every_owned_button_is_up() {
