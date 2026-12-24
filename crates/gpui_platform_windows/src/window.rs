@@ -1963,9 +1963,13 @@ impl CaptionButton {
     }
 }
 
-/// Client presses that acquired capture on this HWND.
+/// Client and custom chrome presses that acquired capture on this HWND.
 #[derive(Default)]
-struct CaptureButtons(Cell<u8>);
+struct CaptureButtons {
+    held: Cell<u8>,
+    generation: Cell<u64>,
+    caption_menu: Cell<bool>,
+}
 
 impl CaptureButtons {
     fn bit(button: MouseButton) -> u8 {
@@ -1978,22 +1982,47 @@ impl CaptureButtons {
         }
     }
 
+    fn begin_press(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
     fn press(&self, button: MouseButton) {
-        self.0.set(self.0.get() | Self::bit(button));
+        self.begin_press();
+        self.held.set(self.held.get() | Self::bit(button));
+        if button == MouseButton::Right {
+            self.caption_menu.set(false);
+        }
+    }
+
+    fn contains(&self, button: MouseButton) -> bool {
+        self.held.get() & Self::bit(button) != 0
+    }
+
+    fn first_pressed(&self) -> Option<MouseButton> {
+        [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Navigate(NavigationDirection::Back),
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ]
+        .into_iter()
+        .find(|button| self.contains(*button))
     }
 
     fn release_last(&self, button: MouseButton) -> bool {
-        let previous = self.0.get();
-        self.0.set(previous & !Self::bit(button));
+        let previous = self.held.get();
+        self.held.set(previous & !Self::bit(button));
         previous != 0 && self.is_empty()
     }
 
     fn is_empty(&self) -> bool {
-        self.0.get() == 0
+        self.held.get() == 0
     }
 
     fn clear(&self) -> bool {
-        self.0.replace(0) != 0
+        self.caption_menu.set(false);
+        self.held.replace(0) != 0
     }
 }
 
@@ -2627,6 +2656,7 @@ mod tests {
     mod input;
     #[cfg(feature = "native-child-windows")]
     mod native_child_repaint;
+    mod residual;
     #[cfg(feature = "d3d11")]
     mod restore;
 

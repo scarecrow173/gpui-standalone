@@ -620,6 +620,8 @@ impl WindowsWindowInner {
         position: POINT,
         non_client: Option<(u32, LPARAM)>,
     ) -> Option<isize> {
+        let caption_menu =
+            button == MouseButton::Right && self.state.capture_buttons.caption_menu.take();
         // Retire the press before ReleaseCapture can synchronously notify us.
         if self.state.capture_buttons.release_last(button)
             && !self.state.caption_button_press.get().is_held()
@@ -646,9 +648,23 @@ impl WindowsWindowInner {
             self.state.scale_factor.get(),
         );
         let result = self.dispatch_mouse_up(button, logical_position, click_count);
+        // Capture can turn a caption release into WM_RBUTTONUP.
+        let menu_position = non_client.or_else(|| {
+            if !caption_menu || !self.is_registered() {
+                return None;
+            }
+            let mut screen = position;
+            // SAFETY: The original window is still registered and screen is writable.
+            if !unsafe { ClientToScreen(handle, &mut screen) }.as_bool() {
+                return None;
+            }
+            let hit = self.hit_test(handle, screen)?;
+            let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
+            Some((hit as u32, LPARAM(packed as isize)))
+        });
         if button == MouseButton::Right
             && self.hide_title_bar
-            && let Some((HTCAPTION, screen_position)) = non_client
+            && let Some((HTCAPTION, screen_position)) = menu_position
         {
             if result.is_none_or(|result| result.propagate && !result.default_prevented) {
                 self.request_window_menu(screen_position);
@@ -1308,7 +1324,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            pressed_button: None,
+            pressed_button: self.state.capture_buttons.first_pressed(),
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;
@@ -1390,62 +1406,106 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        // Only app-drawn caption buttons are ours to end. With the OS title bar
-        // `DefWindowProc` owns the press, its capture and the action.
-        let captured = if button == MouseButton::Left
-            && self.hide_title_bar
-            && let Some(control) = CaptionButton::from_hit(wparam.0 as u32)
+        let first_mouse = self.state.first_click.replace(false);
+        if !self.hide_title_bar {
+            return None;
+        }
+        let hit = wparam.0 as u32;
+        let control = if button == MouseButton::Left {
+            CaptionButton::from_hit(hit)
+        } else {
+            None
+        };
+        let menu = button == MouseButton::Right && hit == HTCAPTION;
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        // SAFETY: The message targets a live HWND and both outputs are local.
+        unsafe {
+            if !ScreenToClient(handle, &mut cursor_point).as_bool() {
+                return None;
+            }
+            if control.is_none() && !menu {
+                let mut client = RECT::default();
+                GetClientRect(handle, &mut client).ok()?;
+                if !PtInRect(&client, cursor_point).as_bool() {
+                    return None;
+                }
+            }
+        }
+        let buttons = &self.state.capture_buttons;
+        let callback = self.state.callbacks.input.take();
+        if callback.is_none() && control.is_none() {
+            return None;
+        }
+        let generation = buttons.generation.get();
+        if !acquire_capture(handle)
+            || !self.is_registered()
+            || generation != buttons.generation.get()
         {
-            // `DefWindowProc` captures the mouse for the caption press we take
-            // from it. Without the capture, the moves and the release go to
-            // whatever window is under the pointer once it leaves this one.
-            if acquire_capture(handle) {
+            self.state.callbacks.input.set(callback);
+            return Some(0);
+        }
+        if let Some(control) = control {
+            buttons.begin_press();
+            self.state
+                .caption_button_press
+                .set(CaptionButtonPress::Held(control));
+        } else {
+            buttons.press(button);
+            if menu {
+                buttons.caption_menu.set(true);
+            }
+        }
+        let generation = buttons.generation.get();
+        let Some(mut callback) = callback else {
+            return Some(0);
+        };
+        let physical_point = point(DevicePixels(cursor_point.x), DevicePixels(cursor_point.y));
+        let result = callback(PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: logical_point(
+                cursor_point.x as f32,
+                cursor_point.y as f32,
+                self.state.scale_factor.get(),
+            ),
+            modifiers: current_modifiers(),
+            click_count: self.state.click_state.update(button, physical_point),
+            first_mouse,
+        }));
+        self.state.callbacks.input.set(Some(callback));
+        // A nested callback may have transferred capture or started another press on this HWND.
+        if !self.is_registered() || generation != buttons.generation.get()
+            // SAFETY: Query this UI thread's current capture owner.
+            || unsafe { GetCapture() } != handle
+        {
+            return Some(0);
+        }
+        if control.is_some() {
+            if !result.propagate && self.state.caption_button_press.get().is_held() {
                 self.state
                     .caption_button_press
-                    .set(CaptionButtonPress::Held(control));
-                true
-            } else {
-                false
+                    .set(CaptionButtonPress::AppHandled);
             }
-        } else {
-            false
-        };
-
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            let scale_factor = self.state.scale_factor.get();
-            let mut cursor_point = POINT {
-                x: lparam.signed_loword().into(),
-                y: lparam.signed_hiword().into(),
-            };
-            // SAFETY: The receiving HWND is live and cursor_point is writable.
-            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-            let physical_point = point(DevicePixels(cursor_point.x), DevicePixels(cursor_point.y));
-            let click_count = self.state.click_state.update(button, physical_point);
-
-            let input = PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-                modifiers: current_modifiers(),
-                click_count,
-                first_mouse: self.state.first_click.replace(false),
-            });
-            let handled = !func(input).propagate;
-            self.state.callbacks.input.set(Some(func));
-
-            if handled {
-                // The app took the press, so only the capture stays ours: it
-                // still returns the release to this window, but the platform
-                // does not act on it.
-                if captured && self.state.caption_button_press.get().is_held() {
-                    self.state
-                        .caption_button_press
-                        .set(CaptionButtonPress::AppHandled);
-                }
+            return Some(0);
+        }
+        if !buttons.contains(button) || !result.propagate || result.default_prevented || menu {
+            return Some(0);
+        }
+        // DefWindowProc may start a move/size loop with no matching up. Release
+        // first so WM_CAPTURECHANGED cancels the entire chord exactly once.
+        // SAFETY: We still own capture. A loss callback may reacquire it.
+        unsafe {
+            ReleaseCapture().log_err();
+            if !GetCapture().is_invalid()
+                || !self.is_registered()
+                || generation != buttons.generation.get()
+            {
                 return Some(0);
             }
         }
-
-        captured.then_some(0)
+        None
     }
 
     fn handle_nc_mouse_up_msg(
@@ -1455,6 +1515,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if !self.state.capture_buttons.contains(button)
+            && !(button == MouseButton::Left && self.state.caption_button_press.get().is_held())
+        {
+            return None;
+        }
         let mut position = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
