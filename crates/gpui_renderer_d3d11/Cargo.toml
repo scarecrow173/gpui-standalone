@@ -19,6 +19,7 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
+native-child-windows = ["windows/Win32_Graphics_Dwm"]
 bench-support = ["gpui/bench-support", "headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.

@@ -938,7 +938,8 @@ impl WindowResources {
         };
         let dwstyle = dwstyle | WS_CAPTION | WS_CLIPSIBLINGS;
         dwexstyle |= WS_EX_WINDOWEDGE;
-        if graphics.uses_direct_composition() {
+        // Native children need a redirected surface beneath the composition visuals.
+        if graphics.uses_direct_composition() && !cfg!(feature = "native-child-windows") {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
 
@@ -1499,11 +1500,13 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
-        self.state
-            .renderer
-            .borrow_mut()
+        let mut renderer = self.state.renderer.borrow_mut();
+        #[cfg(feature = "native-child-windows")]
+        renderer.sync_native_children().log_err();
+        renderer
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        drop(renderer);
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.

@@ -35,6 +35,8 @@ use crate::window::{
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+#[cfg(feature = "native-child-windows")]
+const NATIVE_CHILD_TIMER_ID: usize = 2;
 
 pub(super) fn wheel_scroll_delta(
     shift: bool,
@@ -269,6 +271,16 @@ impl WindowsWindowInner {
     }
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        #[cfg(feature = "native-child-windows")]
+        if wparam.0 == NATIVE_CHILD_TIMER_ID {
+            // A nested message loop during draw or recovery can defer sync to the next tick.
+            if !self.destroyed.get()
+                && let Ok(mut renderer) = self.state.renderer.try_borrow_mut()
+            {
+                renderer.sync_native_children().log_err();
+            }
+            return Some(0);
+        }
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
             if let Some(platform) = self.resources.platform.upgrade() {
                 platform.drain_during_resize();
@@ -302,6 +314,11 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        #[cfg(feature = "native-child-windows")]
+        // SAFETY: WM_DESTROY still owns a live HWND. Not all windows have this timer.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), NATIVE_CHILD_TIMER_ID);
+        }
         self.unregister();
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
         // Windows destroys owned windows without going through WindowsWindow::drop.
@@ -978,6 +995,22 @@ impl WindowsWindowInner {
     }
 
     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
+        #[cfg(feature = "native-child-windows")]
+        if self.state.renderer.borrow().uses_direct_composition() {
+            // Child moves and visibility changes need not schedule a parent frame.
+            // SAFETY: This timer delivers WM_TIMER to the creating thread until WM_DESTROY.
+            if unsafe {
+                SetTimer(
+                    Some(handle),
+                    NATIVE_CHILD_TIMER_ID,
+                    USER_TIMER_MINIMUM,
+                    None,
+                )
+            } == 0
+            {
+                log::error!("Could not start native child synchronization timer");
+            }
+        }
         if self.hide_title_bar {
             notify_frame_changed(handle);
             Some(0)
