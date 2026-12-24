@@ -6914,7 +6914,7 @@ impl Window {
         }
 
         if capture_lost {
-            cx.stop_active_drag(self);
+            cx.cancel_drag_on_capture_loss(self);
         } else if event.is::<MouseUpEvent>() {
             cx.finish_mouse_drag(self);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
@@ -10807,6 +10807,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn capture_loss_does_not_cancel_an_external_file_drag(cx: &mut TestAppContext) {
+        let target = cx.add_window(|_, _| Empty);
+        let platform = cx.platform().expect_window(target.into());
+        let position = point(px(30.), px(30.));
+        platform.simulate_input(
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths([PathBuf::from("external")].into_iter().collect()),
+            }
+            .to_platform_input(),
+        );
+        assert!(cx.read(|cx| cx.has_active_drag()));
+        platform.simulate_capture_loss();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| {
+            cx.active_drag_value()
+                .is_some_and(|value| value.is::<ExternalPaths>())
+        }));
+        platform.simulate_input(FileDropEvent::Exited.to_platform_input());
+        assert!(!cx.read(|cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
+    fn capture_loss_cancels_a_restored_drag_only_in_its_source(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("restored-drag");
+        let drag = start_drag(cx, path.clone(), true);
+        let source = cx.platform().expect_window(drag.window);
+        source.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(-1.), px(20.)),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }));
+        assert!(!cx.read(|cx| cx.has_active_drag()));
+        source.simulate_input(
+            FileDropEvent::Entered {
+                position: point(px(30.), px(30.)),
+                paths: ExternalPaths([path].into_iter().collect()),
+            }
+            .to_platform_input(),
+        );
+        assert!(cx.read(|cx| {
+            cx.active_drag_value()
+                .is_some_and(|value| value.is::<PathBuf>())
+        }));
+        let other = cx.add_window(|_, _| Empty);
+        cx.platform()
+            .expect_window(other.into())
+            .simulate_capture_loss();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| cx.has_active_drag()));
+        source.simulate_capture_loss();
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| cx.has_active_drag()));
+        assert!(!cx.update(|cx| cx.end_platform_drag(drag.window.window_id())));
+    }
+
+    #[gpui::test]
     fn file_drag_is_promoted_once_and_restored_in_source_window(cx: &mut TestAppContext) {
         let successful_path = std::env::temp_dir().join("successful-drag");
         let successful = start_drag(cx, successful_path.clone(), true);
@@ -12807,6 +12864,79 @@ mod tests {
         platform.simulate_input(up());
         assert_eq!(target.drops.get(), 1);
         assert_eq!(target.losses.get(), 2);
+    }
+
+    #[gpui::test]
+    fn capture_loss_in_one_window_preserves_another_windows_drag(cx: &mut TestAppContext) {
+        let position = point(px(5.), px(10.));
+        let down = MouseDownEvent {
+            position,
+            ..Default::default()
+        };
+        let up = MouseUpEvent {
+            position,
+            ..Default::default()
+        };
+
+        for pending_loss in [false, true] {
+            let a = CaptureTarget::default();
+            let b = CaptureTarget::default();
+            let a_handle = cx.add_window(|_, _| a.clone());
+            let b_handle = cx.add_window(|_, _| b.clone());
+            let a_window = cx.platform().expect_window(a_handle.into());
+            let b_window = cx.platform().expect_window(b_handle.into());
+            for handle in [a_handle, b_handle] {
+                cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            cx.run_until_parked();
+
+            a_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }));
+            a_window.simulate_input(down.clone().to_platform_input());
+            cx.update_window(a_handle.into(), |_, window, cx| {
+                assert!(window.captured_hitbox().is_some());
+                assert!(!cx.has_active_drag());
+            })
+            .unwrap();
+            if pending_loss {
+                a_window.simulate_capture_loss();
+            } else {
+                a_window.simulate_input(up.clone().to_platform_input());
+            }
+
+            b_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }));
+            b_window.simulate_input(down.clone().to_platform_input());
+            assert!(!cx.read(|cx| cx.has_active_drag()));
+            b_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(40.), px(10.)),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }));
+            assert!(
+                cx.read(|cx| cx.has_active_drag()),
+                "B must start a local drag before A's task runs"
+            );
+            assert_eq!(a.losses.get(), 0);
+            cx.run_until_parked();
+            assert_eq!(a.losses.get(), usize::from(pending_loss));
+            cx.update_window(a_handle.into(), |_, window, _| {
+                assert!(window.captured_hitbox().is_none());
+            })
+            .unwrap();
+            assert!(
+                cx.read(|cx| cx.has_active_drag()),
+                "pending_loss={pending_loss}"
+            );
+            b_window.simulate_input(up.clone().to_platform_input());
+            assert_eq!(b.losses.get(), 0);
+            assert_eq!(b.drops.get(), 1, "pending_loss={pending_loss}");
+        }
     }
 
     #[gpui::test]

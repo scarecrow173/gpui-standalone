@@ -32,8 +32,13 @@ pub type ExternalDragPayloadSource =
 
 #[derive(Default)]
 pub(super) struct DragState {
-    active: Option<AnyDrag>,
+    active: Option<ActiveDrag>,
     platform: Option<PlatformDrag>,
+}
+
+struct ActiveDrag {
+    local_source: Option<WindowId>,
+    drag: AnyDrag,
 }
 
 struct PlatformDrag {
@@ -42,7 +47,7 @@ struct PlatformDrag {
 }
 
 enum PlatformDragState {
-    Suspended(AnyDrag),
+    Suspended(ActiveDrag),
     /// A drop can consume the active drag before the platform ends the session.
     RestoredInSourceWindow,
 }
@@ -62,7 +67,21 @@ impl App {
 
     /// Gets the cursor style of the currently active drag operation.
     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
-        self.drag.active.as_ref().and_then(|drag| drag.cursor_style)
+        self.drag
+            .active
+            .as_ref()
+            .and_then(|active| active.drag.cursor_style)
+    }
+
+    pub(crate) fn cancel_drag_on_capture_loss(&mut self, window: &mut Window) {
+        if self
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|active| active.local_source == Some(window.window_handle().window_id()))
+        {
+            self.stop_active_drag(window);
+        }
     }
 
     /// Stops active drag and clears any related effects.
@@ -87,20 +106,23 @@ impl App {
         cursor_style: CursorStyle,
         window: &mut Window,
     ) -> bool {
-        let Some(drag) = &mut self.drag.active else {
+        let Some(active) = &mut self.drag.active else {
             return false;
         };
-        drag.cursor_style = Some(cursor_style);
+        active.drag.cursor_style = Some(cursor_style);
         window.refresh();
         true
     }
 
     pub(crate) fn active_drag_value(&self) -> Option<&Arc<dyn Any>> {
-        self.drag.active.as_ref().map(|drag| &drag.value)
+        self.drag.active.as_ref().map(|active| &active.drag.value)
     }
 
-    pub(crate) fn start_local_drag(&mut self, drag: AnyDrag) {
-        self.drag.active = Some(drag);
+    pub(crate) fn start_local_drag(&mut self, source: WindowId, drag: AnyDrag) {
+        self.drag.active = Some(ActiveDrag {
+            local_source: Some(source),
+            drag,
+        });
     }
 
     pub(crate) fn prepaint_drag_preview(&mut self, window: &mut Window) -> Option<AnyElement> {
@@ -127,9 +149,9 @@ impl App {
         &mut self,
         callback: impl FnOnce(&AnyDrag, &mut Self) -> R,
     ) -> Option<R> {
-        let drag = self.drag.active.take()?;
-        let result = callback(&drag, self);
-        self.drag.active = Some(drag);
+        let active = self.drag.active.take()?;
+        let result = callback(&active.drag, self);
+        self.drag.active = Some(active);
         Some(result)
     }
 
@@ -139,8 +161,8 @@ impl App {
         &mut self,
         dispatch: impl FnOnce(&dyn Any, &mut Self),
     ) -> Option<()> {
-        let drag = self.drag.active.take()?;
-        dispatch(drag.value.as_ref(), self);
+        let active = self.drag.active.take()?;
+        dispatch(active.drag.value.as_ref(), self);
         Some(())
     }
 
@@ -160,7 +182,7 @@ impl App {
             .drag
             .active
             .as_mut()
-            .and_then(|drag| drag.external_payload_source.take())
+            .and_then(|active| active.drag.external_payload_source.take())
         else {
             return;
         };
@@ -189,17 +211,20 @@ impl App {
         if let Some(drag) = self.restore_platform_drag(window_id) {
             self.drag.active = Some(drag);
         } else if !self.has_active_drag() {
-            self.drag.active = Some(AnyDrag {
-                value: Arc::new(paths.clone()),
-                view: self.new(|_| paths).into(),
-                cursor_offset: position,
-                cursor_style: None,
-                external_payload_source: None,
+            self.drag.active = Some(ActiveDrag {
+                local_source: None,
+                drag: AnyDrag {
+                    value: Arc::new(paths.clone()),
+                    view: self.new(|_| paths).into(),
+                    cursor_offset: position,
+                    cursor_style: None,
+                    external_payload_source: None,
+                },
             });
         }
     }
 
-    fn restore_platform_drag(&mut self, window_id: WindowId) -> Option<AnyDrag> {
+    fn restore_platform_drag(&mut self, window_id: WindowId) -> Option<ActiveDrag> {
         let platform_drag = self
             .drag
             .platform
