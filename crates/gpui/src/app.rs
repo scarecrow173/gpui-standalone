@@ -948,6 +948,8 @@ pub struct App {
     new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    #[cfg(target_os = "windows")]
+    pub(crate) pending_activations: Rc<crate::window::PendingActivations>,
     focus_handles: FocusRegistry,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     menus: RefCell<Option<Vec<Menu>>>,
@@ -1107,6 +1109,8 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
+                #[cfg(target_os = "windows")]
+                pending_activations: Default::default(),
                 focus_handles: FocusRegistry::default(),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 menus: RefCell::new(None),

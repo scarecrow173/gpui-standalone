@@ -93,7 +93,12 @@ impl AppCell {
             self.borrow_origin.set(Some(attempted));
         }
         let _trace = trace_borrow();
-        Ok(read(&app))
+        let result = read(&app);
+        #[cfg(target_os = "windows")]
+        if starts_borrow_group {
+            app.pending_activations.retry_if_blocked(&app);
+        }
+        Ok(result)
     }
 
     #[track_caller]
@@ -139,7 +144,10 @@ impl AppCell {
             })?;
         self.borrow_origin.set(Some(attempted));
         let _trace = trace_borrow();
-        Ok(f(&mut app))
+        let result = f(&mut app);
+        #[cfg(target_os = "windows")]
+        app.pending_activations.retry_if_blocked(&app);
+        Ok(result)
     }
 
     fn check_available(&self) -> Result<(), AppAccessError> {

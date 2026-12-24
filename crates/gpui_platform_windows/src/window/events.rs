@@ -587,7 +587,7 @@ impl WindowsWindowInner {
             position: logical_point(x as f32, y as f32, scale_factor),
             modifiers: current_modifiers(),
             click_count,
-            first_mouse: false,
+            first_mouse: self.state.first_click.replace(false),
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -967,6 +967,9 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        self.state
+            .first_click
+            .set(wparam.loword() as u32 == WA_CLICKACTIVE);
 
         let this = self.clone();
 
@@ -978,18 +981,25 @@ impl WindowsWindowInner {
         // This fixes the issue where Alt-Tab away and back leaves stale modifier state
         // (especially the Alt key) because Windows doesn't always send key-up events to
         // windows that have lost focus.
-        if activated {
+        let mut modifiers = activated.then(|| {
             this.state.last_reported_modifiers.set(None);
             this.state.last_reported_capslock.set(None);
-
-            if let Some(mut func) = this.state.callbacks.input.take() {
-                let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                func(input);
-                this.state.callbacks.input.set(Some(func));
+            ModifiersChangedEvent {
+                modifiers: current_modifiers(),
+                capslock: current_capslock(),
             }
+        });
+        if let Some(stage) = self.state.callbacks.staged_activation.take() {
+            let window = Rc::downgrade(self);
+            stage(
+                modifiers.take(),
+                Box::new(move || {
+                    window
+                        .upgrade()
+                        .is_some_and(|window| window.is_registered())
+                }),
+            );
+            self.state.callbacks.staged_activation.set(Some(stage));
         }
 
         self.resources
@@ -1004,6 +1014,13 @@ impl WindowsWindowInner {
                 {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
+                }
+                if let Some(event) = modifiers
+                    && this.is_registered()
+                    && let Some(mut input) = this.state.callbacks.input.take()
+                {
+                    input(PlatformInput::ModifiersChanged(event));
+                    this.state.callbacks.input.set(Some(input));
                 }
             })
             .detach();
@@ -1410,7 +1427,7 @@ impl WindowsWindowInner {
                 position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
                 modifiers: current_modifiers(),
                 click_count,
-                first_mouse: false,
+                first_mouse: self.state.first_click.replace(false),
             });
             let handled = !func(input).propagate;
             self.state.callbacks.input.set(Some(func));

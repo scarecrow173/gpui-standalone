@@ -1448,6 +1448,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Report involuntary pointer capture loss, independently of focus and input callbacks.
     fn on_mouse_capture_lost(&self, _callback: Box<dyn FnMut()>) {}
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
+    /// Opt into ordered delivery instead of `on_active_status_change`. Pass the
+    /// activation-time modifiers (None for deactivation) and a native liveness check.
+    #[cfg(target_os = "windows")]
+    fn on_staged_activation(
+        &self,
+        _callback: Box<dyn Fn(Option<crate::ModifiersChangedEvent>, Box<dyn Fn() -> bool>)>,
+    ) -> bool {
+        false
+    }
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside
     /// of any window update.

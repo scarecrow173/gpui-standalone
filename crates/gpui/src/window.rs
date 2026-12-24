@@ -1696,7 +1696,117 @@ fn default_bounds(
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+#[cfg(target_os = "windows")]
+struct PendingActivation {
+    handle: AnyWindowHandle,
+    capture_lost: Rc<Cell<bool>>,
+    modifiers: Option<ModifiersChangedEvent>,
+    is_live: Box<dyn Fn() -> bool>,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+pub(crate) struct PendingActivations {
+    queue: RefCell<std::collections::VecDeque<PendingActivation>>,
+    blocked: Cell<bool>,
+}
+
+#[cfg(target_os = "windows")]
+impl PendingActivations {
+    fn enqueue(self: &Rc<Self>, cx: &crate::AsyncApp, activation: PendingActivation) {
+        let schedule = self.queue.borrow().is_empty();
+        self.queue.borrow_mut().push_back(activation);
+        if schedule {
+            self.schedule(cx);
+        }
+    }
+
+    fn schedule(self: &Rc<Self>, cx: &crate::AsyncApp) {
+        let pending = self.clone();
+        cx.spawn(async move |cx| {
+            if let Err(crate::AppAccessError::Borrowed { .. }) = pending.drain(cx) {
+                // A nested message loop ran the task during an app borrow.
+                // Wait for that borrow to finish instead of polling the executor.
+                pending.blocked.set(true);
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn retry_if_blocked(self: &Rc<Self>, cx: &App) {
+        if self.blocked.take() {
+            self.schedule(&cx.to_async());
+        }
+    }
+
+    fn drain(&self, cx: &crate::AsyncApp) -> Result<(), crate::AppAccessError> {
+        if self.queue.borrow().is_empty() {
+            return Ok(());
+        }
+        cx.try_update(|cx| {
+            loop {
+                // Observers may synchronously enqueue another window's activation.
+                let Some(next) = self.queue.borrow_mut().pop_front() else {
+                    break;
+                };
+                if !(next.is_live)() {
+                    continue;
+                }
+                let _ = next.handle.update(cx, |_, window, cx| {
+                    window.apply_activation(next.modifiers.is_some(), next.modifiers.as_ref(), cx);
+                    if let Some(event) = next.modifiers
+                        && !window.removed
+                        && (next.is_live)()
+                    {
+                        window.dispatch_pending_capture_loss(&next.capture_lost, cx);
+                        if !window.removed && (next.is_live)() {
+                            window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+                        }
+                    }
+                });
+            }
+        })
+    }
+}
+
 impl Window {
+    fn dispatch_pending_capture_loss(&mut self, pending: &Cell<bool>, cx: &mut App) {
+        if pending.replace(false) {
+            self.dispatch_event(
+                PlatformInput::MouseCaptureLost(crate::MouseCaptureLostEvent),
+                cx,
+            );
+        }
+    }
+
+    fn apply_activation(
+        &mut self,
+        active: bool,
+        snapshot: Option<&ModifiersChangedEvent>,
+        cx: &mut App,
+    ) {
+        self.active.set(active);
+        #[cfg(target_os = "macos")]
+        if active && let Some(tabs) = self.platform_window.tabbed_windows() {
+            SystemWindowTabController::sync_tab_group(cx, tabs);
+        }
+        if let Some(snapshot) = snapshot {
+            self.modifiers = snapshot.modifiers;
+            self.capslock = snapshot.capslock;
+        } else {
+            self.modifiers = self.platform_window.modifiers();
+            self.capslock = self.platform_window.capslock();
+        }
+        self.pending_modifier.reset(self.modifiers);
+        self.activation_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+        self.bounds_changed(cx);
+        self.refresh();
+        #[cfg(target_os = "macos")]
+        SystemWindowTabController::update_last_active(cx, self.handle.id);
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         options: WindowOptions,
@@ -2309,39 +2419,45 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_active_status_change(Box::new({
-            let mut cx = cx.to_async();
-            move |active| {
-                handle
-                    .update(&mut cx, |_, window, cx| {
-                        window.active.set(active);
-                        #[cfg(target_os = "macos")]
-                        if active && let Some(tabs) = window.platform_window.tabbed_windows() {
-                            SystemWindowTabController::sync_tab_group(cx, tabs);
-                        }
-                        window.modifiers = window.platform_window.modifiers();
-                        window.capslock = window.platform_window.capslock();
-                        window.pending_modifier.reset(window.modifiers);
-                        window
-                            .activation_observers
-                            .clone()
-                            .retain(|callback| callback(window, cx));
-
-                        window.bounds_changed(cx);
-                        window.refresh();
-
-                        #[cfg(target_os = "macos")]
-                        SystemWindowTabController::update_last_active(cx, window.handle.id);
-                    })
-                    .with_context(|| {
-                        format!(
-                            "handling active status change for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
+        // A sibling's input can drain this window's activation before its loss task runs.
+        let capture_lost = Rc::new(Cell::new(false));
+        #[cfg(target_os = "windows")]
+        let staged = platform_window.on_staged_activation(Box::new({
+            let capture_lost = capture_lost.clone();
+            let pending = cx.pending_activations.clone();
+            let cx = cx.to_async();
+            move |modifiers, is_live| {
+                pending.enqueue(
+                    &cx,
+                    PendingActivation {
+                        handle,
+                        capture_lost: capture_lost.clone(),
+                        modifiers,
+                        is_live,
+                    },
+                );
             }
         }));
+        #[cfg(not(target_os = "windows"))]
+        let staged = false;
+        if !staged {
+            platform_window.on_active_status_change(Box::new({
+                let mut cx = cx.to_async();
+                move |active| {
+                    handle
+                        .update(&mut cx, |_, window, cx| {
+                            window.apply_activation(active, None, cx);
+                        })
+                        .with_context(|| {
+                            format!(
+                                "handling active status change for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                }
+            }));
+        }
         platform_window.on_visibility_change(Box::new({
             let mut cx = cx.to_async();
             move |_| {
@@ -2378,7 +2494,6 @@ impl Window {
         // Transfer may be nested inside another input callback or a mutable
         // App update. Flag it without borrowing App. The next input drains it
         // first if it wins the race with the foreground task.
-        let capture_lost = Rc::new(Cell::new(false));
         platform_window.on_mouse_capture_lost(Box::new({
             let pending = capture_lost.clone();
             let cx = cx.to_async();
@@ -2387,12 +2502,7 @@ impl Window {
                     let pending = pending.clone();
                     cx.spawn(async move |cx| {
                         let _ = handle.update(cx, |_, window, cx| {
-                            if pending.replace(false) {
-                                window.dispatch_event(
-                                    PlatformInput::MouseCaptureLost(crate::MouseCaptureLostEvent),
-                                    cx,
-                                );
-                            }
+                            window.dispatch_pending_capture_loss(&pending, cx);
                         });
                     })
                     .detach();
@@ -2400,15 +2510,17 @@ impl Window {
             }
         }));
         platform_window.on_input({
+            #[cfg(target_os = "windows")]
+            let pending = cx.pending_activations.clone();
             let mut cx = cx.to_async();
             Box::new(move |event| {
+                #[cfg(target_os = "windows")]
+                let _ = pending.drain(&cx);
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        if capture_lost.replace(false) {
-                            window.dispatch_event(
-                                PlatformInput::MouseCaptureLost(crate::MouseCaptureLostEvent),
-                                cx,
-                            );
+                        window.dispatch_pending_capture_loss(&capture_lost, cx);
+                        if window.removed {
+                            return DispatchEventResult::default();
                         }
                         window.dispatch_event(event, cx)
                     })
@@ -9059,6 +9171,45 @@ mod tests {
                 assert_eq!(window.focus_generation(), unfocused_generation);
             })
             .expect("window exists");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn activation_retries_after_nested_foreground_drain(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| EmptyView);
+        let platform = cx.platform().expect_window(handle.into());
+        let app = cx.to_async();
+        let pending = app.read_app(|cx| cx.pending_activations.clone());
+        for mutable in [true, false] {
+            platform.simulate_active_status_change(false);
+            cx.run_until_parked();
+            pending.enqueue(
+                &app,
+                super::PendingActivation {
+                    handle: handle.into(),
+                    capture_lost: Rc::default(),
+                    modifiers: Some(crate::ModifiersChangedEvent {
+                        modifiers: crate::Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    is_live: Box::new(|| true),
+                },
+            );
+            if mutable {
+                app.update(|_| cx.run_until_parked());
+            } else {
+                app.read_app(|_| cx.run_until_parked());
+            }
+            cx.run_until_parked();
+            handle
+                .update(cx, |_, window, _| {
+                    assert!(window.is_window_active() && window.modifiers().shift);
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]

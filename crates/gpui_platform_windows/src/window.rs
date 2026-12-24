@@ -173,6 +173,7 @@ struct WindowsWindowState {
     ime_enabled: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
+    first_click: Cell<bool>,
     last_reported_capslock: Cell<Option<Capslock>>,
     hovered: Cell<bool>,
     mouse_tracking: Cell<bool>,
@@ -275,6 +276,7 @@ impl WindowsWindowState {
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
+            first_click: Cell::new(false),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
             mouse_tracking: Cell::new(false),
@@ -807,6 +809,8 @@ struct Callbacks {
     input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
     mouse_capture_lost: Cell<Option<Box<dyn FnMut()>>>,
     active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
+    staged_activation:
+        Cell<Option<Box<dyn Fn(Option<ModifiersChangedEvent>, Box<dyn Fn() -> bool>)>>>,
     visibility_change: Cell<Option<Box<dyn FnMut(WindowVisibility)>>>,
     hovered_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
     resize: Cell<Option<Box<dyn FnMut(Size<Pixels>, f32)>>>,
@@ -1443,11 +1447,21 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.state.callbacks.staged_activation.set(None);
         self.inner
             .state
             .callbacks
             .active_status_change
             .set(Some(callback));
+    }
+
+    fn on_staged_activation(
+        &self,
+        callback: Box<dyn Fn(Option<ModifiersChangedEvent>, Box<dyn Fn() -> bool>)>,
+    ) -> bool {
+        self.state.callbacks.active_status_change.set(None);
+        self.state.callbacks.staged_activation.set(Some(callback));
+        true
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
@@ -2603,6 +2617,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    mod activation_probe;
     mod capture_probe;
     mod close;
     mod input;
