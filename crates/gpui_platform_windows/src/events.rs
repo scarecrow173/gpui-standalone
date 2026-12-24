@@ -45,7 +45,8 @@ fn stash_while_minimized<T>(live: &Cell<Option<T>>, saved: &Cell<Option<T>>) {
 
 #[cfg(test)]
 mod minimize_tests {
-    use super::*;
+    use super::stash_while_minimized;
+    use std::cell::Cell;
 
     #[test]
     fn duplicate_minimize_preserves_callback_for_restore() {
