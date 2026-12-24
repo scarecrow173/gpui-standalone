@@ -329,12 +329,32 @@ impl WindowsWindowInner {
         self.draw_window(handle, false)
     }
 
-    fn handle_close_msg(&self) -> Option<isize> {
+    fn handle_close_msg(self: &Rc<Self>) -> Option<isize> {
+        // A Win32 close request can arrive during rendering, execution of a
+        // user callback, or the veto itself. Never destroy or use a borrowed
+        // callback as implicit approval. Coalesce until this decision returns.
+        if !self.state.close_pending.replace(true) {
+            let weak = Rc::downgrade(self);
+            self.executor
+                .spawn(async move {
+                    if let Some(this) = weak.upgrade() {
+                        if !this.destroyed.get() {
+                            this.evaluate_close();
+                        }
+                        this.state.close_pending.set(false);
+                    }
+                })
+                .detach();
+        }
+        Some(0)
+    }
+
+    fn evaluate_close(&self) {
         if let Some(mut callback) = self.state.callbacks.should_close.take() {
             let should_close = callback();
             self.state.callbacks.should_close.set(Some(callback));
             if !should_close {
-                return Some(0);
+                return;
             }
         }
 
@@ -343,7 +363,6 @@ impl WindowsWindowInner {
         if let Some(callback) = self.state.callbacks.close.take() {
             callback();
         }
-        Some(0)
     }
 
     fn handle_destroy_msg(&self) -> Option<isize> {
