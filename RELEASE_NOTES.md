@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Handle involuntary Win32 capture transfer via `MouseCaptureLostEvent`; cancel drags without synthesizing an up, drop, or click. Exhaustive `PlatformInput` matches must handle `MouseCaptureLost`.
 - gpui_platform: Add `headless-renderer` and `text-system` features. On Windows, `current_headless_renderer` returns a Direct3D 11 renderer that uses the same pipelines that draw windows, and `current_text_system` / `gpui_platform_windows::text_system` creates a DirectWrite text system without creating a platform or window. ([#2](https://github.com/scarecrow173/gpui-standalone/pull/2))
 - gpui: `PlatformHeadlessRenderer::gpu_specs` reports adapter information where supported, including whether a software adapter such as WARP is in use. ([#2](https://github.com/scarecrow173/gpui-standalone/pull/2))
 

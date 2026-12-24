@@ -145,7 +145,12 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_CAPTURECHANGED => {
-                self.state.capture_buttons.clear();
+                if self.state.capture_buttons.clear()
+                    && let Some(mut notify) = self.state.callbacks.mouse_capture_lost.take()
+                {
+                    notify();
+                    self.state.callbacks.mouse_capture_lost.set(Some(notify));
+                }
                 Some(0)
             }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
