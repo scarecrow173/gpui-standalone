@@ -2375,11 +2375,43 @@ impl Window {
                     .log_err();
             }
         }));
+        // Transfer may be nested inside another input callback or a mutable
+        // App update. Flag it without borrowing App. The next input drains it
+        // first if it wins the race with the foreground task.
+        let capture_lost = Rc::new(Cell::new(false));
+        platform_window.on_mouse_capture_lost(Box::new({
+            let pending = capture_lost.clone();
+            let cx = cx.to_async();
+            move || {
+                if !pending.replace(true) {
+                    let pending = pending.clone();
+                    cx.spawn(async move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if pending.replace(false) {
+                                window.dispatch_event(
+                                    PlatformInput::MouseCaptureLost(crate::MouseCaptureLostEvent),
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }));
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        if capture_lost.replace(false) {
+                            window.dispatch_event(
+                                PlatformInput::MouseCaptureLost(crate::MouseCaptureLostEvent),
+                                cx,
+                            );
+                        }
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -6353,19 +6385,24 @@ impl Window {
         &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
+        self.on_any_mouse_event(move |event, phase, window, cx| {
+            if let Some(event) = event.downcast_ref() {
+                listener(event, phase, window, cx)
+            }
+        });
+    }
+
+    pub(crate) fn on_any_mouse_event(
+        &mut self,
+        listener: impl FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
         self.invalidator.debug_assert_paint();
 
         self.rendered_frame
             .records
             .current()
             .mouse_listeners
-            .push(AnyMouseListener::Window(Box::new(
-                move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
-                    if let Some(event) = event.downcast_ref() {
-                        listener(event, phase, window, cx)
-                    }
-                },
-            )));
+            .push(AnyMouseListener::Window(Box::new(listener)));
     }
 
     pub(crate) fn on_element_mouse_event(
@@ -6506,7 +6543,8 @@ impl Window {
                 | FileDropEvent::Submit { .. },
             ) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
-            PlatformInput::KeyUp(_)
+            PlatformInput::MouseCaptureLost(_)
+            | PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_)
             | PlatformInput::MousePressure(_)
             | PlatformInput::MouseExited(_)
@@ -6627,7 +6665,8 @@ impl Window {
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
-            PlatformInput::MousePressure(_)
+            PlatformInput::MouseCaptureLost(_)
+            | PlatformInput::MousePressure(_)
             | PlatformInput::Touch(_)
             | PlatformInput::KeyDown(_)
             | PlatformInput::KeyUp(_) => event,
@@ -6645,7 +6684,8 @@ impl Window {
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_)
             | PlatformInput::KeyDown(_) => true,
-            PlatformInput::MouseExited(_)
+            PlatformInput::MouseCaptureLost(_)
+            | PlatformInput::MouseExited(_)
             | PlatformInput::FileDrop(_)
             | PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_) => false,
@@ -6851,10 +6891,11 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        let capture_lost = event.is::<crate::MouseCaptureLostEvent>();
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
-        if self.is_inspector_picking(cx) {
+        if self.is_inspector_picking(cx) && !capture_lost {
             self.reset_cursor_style(cx);
             self.handle_inspector_mouse_event(event, cx);
             // When inspector is picking, all other mouse handling is skipped.
@@ -6872,14 +6913,16 @@ impl Window {
             self.dispatch_mouse_listeners_bubble(root, event, cx);
         }
 
-        if event.is::<MouseUpEvent>() {
+        if capture_lost {
+            cx.stop_active_drag(self);
+        } else if event.is::<MouseUpEvent>() {
             cx.finish_mouse_drag(self);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
             self.refresh();
         }
 
-        // Auto-release pointer capture on mouse up
-        if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
+        // Let the owner roll back its gesture before releasing capture.
+        if capture_lost || event.is::<MouseUpEvent>() {
             self.captured_hitbox = None;
         }
 
@@ -12617,6 +12660,168 @@ mod tests {
             child_width(window, cx, |window| window.set_rem_size(px(20.))),
             px(40.)
         );
+    }
+
+    #[derive(Default, Clone)]
+    struct CaptureTarget {
+        losses: Rc<Cell<usize>>,
+        releases: Rc<Cell<usize>>,
+        clicks: Rc<Cell<usize>>,
+        drops: Rc<Cell<usize>>,
+    }
+
+    impl Render for CaptureTarget {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let Self {
+                losses,
+                releases,
+                clicks,
+                drops,
+            } = self.clone();
+            div()
+                .id("target")
+                .size_full()
+                .cursor_pointer()
+                .active(|style| style.cursor_text())
+                .child(canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_mouse_event(
+                            move |_: &crate::MouseCaptureLostEvent, phase, _, _| {
+                                if phase.capture() {
+                                    losses.set(losses.get() + 1);
+                                }
+                            },
+                        );
+                    },
+                ))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.capture_pointer(window.mouse_hit_test.ids[0]);
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, _| {
+                    releases.set(releases.get() + 1)
+                })
+                .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                .on_drop(move |_: &(), _, _| drops.set(drops.get() + 1))
+        }
+    }
+
+    #[gpui::test]
+    fn capture_loss_precedes_input_and_cancels_click_and_drag(cx: &mut TestAppContext) {
+        let target = CaptureTarget::default();
+        let handle = cx.add_window(|_, _| target.clone());
+        let platform = cx.platform().expect_window(handle.into());
+        let position = point(px(5.), px(10.));
+        let down = || {
+            MouseDownEvent {
+                position,
+                ..Default::default()
+            }
+            .to_platform_input()
+        };
+        let up = || {
+            MouseUpEvent {
+                position,
+                ..Default::default()
+            }
+            .to_platform_input()
+        };
+        let drag = || {
+            MouseMoveEvent {
+                position: point(px(40.), px(10.)),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }
+            .to_platform_input()
+        };
+        platform.simulate_input(
+            MouseMoveEvent {
+                position,
+                ..Default::default()
+            }
+            .to_platform_input(),
+        );
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.active.set(true);
+            w.draw(cx).clear(cx);
+        })
+        .unwrap();
+        platform.simulate_input(down());
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert!(w.captured_hitbox().is_some());
+            w.draw(cx).clear(cx);
+            assert_eq!(w.rendered_frame.cursor_style(w), Some(CursorStyle::IBeam));
+            platform.simulate_capture_loss();
+            platform.simulate_capture_loss();
+            assert_eq!(target.losses.get(), 0);
+        })
+        .unwrap();
+        platform.simulate_input(drag());
+        assert_eq!(target.losses.get(), 1);
+        assert_eq!(target.releases.get(), 0);
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert!(w.captured_hitbox().is_none());
+            assert!(!cx.has_active_drag());
+            w.draw(cx).clear(cx);
+            assert_eq!(
+                w.rendered_frame.cursor_style(w),
+                Some(CursorStyle::PointingHand)
+            );
+        })
+        .unwrap();
+        platform.simulate_input(up());
+        assert_eq!(target.clicks.get(), 0);
+        assert_eq!(target.drops.get(), 0);
+        platform.simulate_input(down());
+        cx.run_until_parked();
+        assert_eq!(target.losses.get(), 1);
+        platform.simulate_input(up());
+        assert_eq!(target.clicks.get(), 1);
+        assert_eq!(target.releases.get(), 2);
+        cx.update_window(handle.into(), |_, w, _| {
+            assert!(w.captured_hitbox().is_none())
+        })
+        .unwrap();
+        platform.simulate_input(down());
+        platform.simulate_input(drag());
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert!(cx.has_active_drag());
+            w.draw(cx).clear(cx);
+        })
+        .unwrap();
+        platform.simulate_capture_loss();
+        cx.run_until_parked();
+        assert_eq!(target.losses.get(), 2);
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert!(w.captured_hitbox().is_none());
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        platform.simulate_input(up());
+        assert_eq!(target.drops.get(), 0);
+        assert_eq!(target.clicks.get(), 1);
+
+        platform.simulate_input(down());
+        platform.simulate_input(drag());
+        platform.simulate_input(up());
+        assert_eq!(target.drops.get(), 1);
+        assert_eq!(target.losses.get(), 2);
+    }
+
+    #[gpui::test]
+    fn capture_loss_after_close_is_ignored(cx: &mut TestAppContext) {
+        let target = CaptureTarget::default();
+        let handle = cx.add_window(|_, _| target.clone());
+        let platform = cx.platform().expect_window(handle.into());
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            platform.simulate_capture_loss();
+            w.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(target.losses.get(), 0);
     }
 
     #[gpui::test]

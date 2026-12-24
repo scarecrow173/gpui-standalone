@@ -3022,8 +3022,19 @@ impl Interactivity {
 
             {
                 let active_state = active_state.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
+                let pending = element_state.pending_mouse_down.clone();
+                window.on_any_mouse_event(move |event, phase, window, _cx| {
+                    if !phase.capture() {
+                        return;
+                    }
+                    if event.is::<crate::MouseCaptureLostEvent>() {
+                        if let Some(pending) = &pending {
+                            pending.borrow_mut().take();
+                        }
+                    } else if !event.is::<MouseUpEvent>() {
+                        return;
+                    }
+                    if active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
                         window.refresh();
                     }

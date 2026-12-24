@@ -33,7 +33,8 @@ impl TestWindowState {
                 self.capslock = event.capslock;
                 (self.mouse_position, event.modifiers)
             }
-            PlatformInput::KeyDown(_)
+            PlatformInput::MouseCaptureLost(_)
+            | PlatformInput::KeyDown(_)
             | PlatformInput::KeyUp(_)
             | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
             | PlatformInput::LongPress(_)
@@ -47,6 +48,13 @@ impl TestWindowState {
 }
 
 impl TestWindow {
+    #[cfg(test)]
+    pub(crate) fn simulate_capture_loss(&self) {
+        let mut callback = self.0.lock().capture_loss_callback.take().unwrap();
+        callback();
+        self.0.lock().capture_loss_callback = Some(callback);
+    }
+
     pub(crate) fn title(&self) -> Option<String> {
         self.0.lock().title.clone()
     }
@@ -202,6 +210,7 @@ impl TestWindow {
             // Native windows are entered by moving the pointer, before any other pointer input.
             PlatformInput::MouseDown(_)
             | PlatformInput::MouseUp(_)
+            | PlatformInput::MouseCaptureLost(_)
             | PlatformInput::Scroll(_)
             | PlatformInput::Pinch(_)
             | PlatformInput::MousePressure(_)

@@ -324,6 +324,18 @@ impl MouseUpEvent {
     }
 }
 
+/// The OS took pointer capture while a press was still outstanding. Cancel any
+/// gesture owned by this window; this is not a release, click, or drop.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MouseCaptureLostEvent;
+impl Sealed for MouseCaptureLostEvent {}
+impl InputEvent for MouseCaptureLostEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::MouseCaptureLost(self)
+    }
+}
+impl MouseEvent for MouseCaptureLostEvent {}
+
 /// A click event, generated when a mouse button is pressed and released.
 #[derive(Clone, Debug, Default)]
 pub struct MouseClickEvent {
@@ -950,6 +962,8 @@ pub enum PlatformInput {
     MouseDown(MouseDownEvent),
     /// The mouse was released.
     MouseUp(MouseUpEvent),
+    /// Pointer capture was lost without a corresponding release.
+    MouseCaptureLost(MouseCaptureLostEvent),
     /// Mouse pressure.
     MousePressure(MousePressureEvent),
     /// The mouse was moved.
@@ -981,6 +995,7 @@ impl PlatformInput {
             PlatformInput::ModifiersChanged { .. } => None,
             PlatformInput::MouseDown(event) => Some(event),
             PlatformInput::MouseUp(event) => Some(event),
+            PlatformInput::MouseCaptureLost(event) => Some(event),
             PlatformInput::MouseMove(event) => Some(event),
             PlatformInput::MousePressure(event) => Some(event),
             PlatformInput::MouseExited(event) => Some(event),
@@ -1000,7 +1015,7 @@ impl PlatformInput {
             PlatformInput::KeyUp(event) => Some(event),
             PlatformInput::ModifiersChanged(event) => Some(event),
             PlatformInput::MouseDown(_) => None,
-            PlatformInput::MouseUp(_) => None,
+            PlatformInput::MouseUp(_) | PlatformInput::MouseCaptureLost(_) => None,
             PlatformInput::MouseMove(_) => None,
             PlatformInput::MousePressure(_) => None,
             PlatformInput::MouseExited(_) => None,
@@ -1023,6 +1038,7 @@ impl PlatformInput {
             PlatformInput::ModifiersChanged(_) => "modifiers_changed",
             PlatformInput::MouseDown(_) => "mouse_down",
             PlatformInput::MouseUp(_) => "mouse_up",
+            PlatformInput::MouseCaptureLost(_) => "mouse_capture_lost",
             PlatformInput::MousePressure(_) => "mouse_pressure",
             PlatformInput::MouseMove(_) => "mouse_move",
             PlatformInput::MouseExited(_) => "mouse_exited",
@@ -1045,6 +1061,7 @@ impl PlatformInput {
             | PlatformInput::ModifiersChanged(_)
             | PlatformInput::MouseDown(_)
             | PlatformInput::MouseUp(_)
+            | PlatformInput::MouseCaptureLost(_)
             | PlatformInput::MousePressure(_)
             | PlatformInput::MouseMove(_)
             | PlatformInput::MouseExited(_)
