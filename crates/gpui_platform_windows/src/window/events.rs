@@ -232,35 +232,28 @@ impl WindowsWindowInner {
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
 
-        // Don't resize the renderer when the window is minimized, but record that it was minimized so
-        // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+        // Another minimized notification must not discard the saved callback.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+            if let Some(frame) = self.state.callbacks.request_frame.take() {
+                self.state.restore_from_minimized.set(Some(frame));
+            }
             return Some(0);
         }
 
-        let restore = self.state.restore_from_minimized.take();
-        let should_resize_renderer = restore.is_none();
-        if let Some(restore_from_minimized) = restore {
-            self.state
-                .callbacks
-                .request_frame
-                .set(Some(restore_from_minimized));
+        if let Some(frame) = self.state.restore_from_minimized.take() {
+            self.state.callbacks.request_frame.set(Some(frame));
         }
 
-        self.handle_size_change(should_resize_renderer);
+        self.handle_size_change();
         Some(0)
     }
 
-    fn handle_size_change(&self, should_resize_renderer: bool) {
+    fn handle_size_change(&self) {
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
-        if should_resize_renderer {
-            self.state.renderer.borrow_mut().resize(device_size);
-        }
+        // The normal placement may have changed while the window was minimized.
+        self.state.renderer.borrow_mut().resize(device_size);
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(self.state.content_size(), self.state.scale_factor.get());
             self.state.callbacks.resize.set(Some(callback));
@@ -1095,7 +1088,7 @@ impl WindowsWindowInner {
         // `WM_SIZE` and `WM_MOVE` only arrive if the client area's device-pixel
         // size or origin changed, but both logical values change with the scale
         // either way.
-        self.handle_size_change(true);
+        self.handle_size_change();
         self.reconcile_display(handle);
 
         Some(0)

@@ -2605,6 +2605,8 @@ mod tests {
     mod input;
     #[cfg(feature = "native-child-windows")]
     mod native_child_repaint;
+    #[cfg(feature = "d3d11")]
+    mod restore;
 
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
