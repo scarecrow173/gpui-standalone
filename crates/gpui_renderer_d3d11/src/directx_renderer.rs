@@ -183,10 +183,17 @@ impl Drop for Annotation<'_> {
     }
 }
 
+#[cfg(feature = "native-child-windows")]
+#[path = "child_partition.rs"]
+mod child_partition;
+
 struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    // None: original full visual. Some(empty): children cover the entire client.
+    #[cfg(feature = "native-child-windows")]
+    partition: Option<Vec<child_partition::Rect>>,
 }
 
 impl DirectXRendererDevices {
@@ -404,6 +411,35 @@ impl D3D11Renderer {
         let depth_stencil_view = self.resources.as_ref()?.depth_stencil_view.as_ref()?;
         unsafe { context1.DiscardView(depth_stencil_view) };
         Some(())
+    }
+
+    /// Whether this renderer is currently using DirectComposition.
+    #[cfg(feature = "native-child-windows")]
+    pub fn uses_direct_composition(&self) -> bool {
+        self.direct_composition.is_some()
+    }
+
+    /// Synchronize visible native children from the owning window thread.
+    #[cfg(feature = "native-child-windows")]
+    pub fn sync_native_children(&mut self) -> Result<()> {
+        let hwnd = match self.target {
+            RenderTargetKind::Window {
+                hwnd,
+                disable_direct_composition: _,
+            } => hwnd,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            RenderTargetKind::Offscreen => return Ok(()),
+        };
+        if let (Some(composition), Some(resources)) =
+            (&mut self.direct_composition, &self.resources)
+        {
+            let swap_chain = resources
+                .swap_chain
+                .as_ref()
+                .context("DirectComposition needs a swap chain")?;
+            composition.sync_children(hwnd, swap_chain)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1182,6 +1218,8 @@ impl DirectComposition {
             comp_device,
             comp_target,
             comp_visual,
+            #[cfg(feature = "native-child-windows")]
+            partition: None,
         })
     }
 
@@ -1190,6 +1228,206 @@ impl DirectComposition {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
             self.comp_device.Commit()?;
+        }
+        Ok(())
+    }
+}
+
+/// Keep gaps in a shaped child window visible instead of cutting out its bounding box.
+#[cfg(feature = "native-child-windows")]
+fn append_child_holes(
+    hwnd: HWND,
+    bounds: child_partition::Rect,
+    holes: &mut Vec<child_partition::Rect>,
+) -> Result<()> {
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::*,
+        UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_LAYOUTRTL},
+    };
+    let mut box_rect = RECT::default();
+    // SAFETY: The output rectangle is writable for the duration of the call.
+    let kind = unsafe { GetWindowRgnBox(hwnd, &mut box_rect) };
+    // Win32 reports ERROR for an ordinary HWND without an explicit region.
+    if kind == RGN_ERROR {
+        holes.push(bounds);
+        return Ok(());
+    }
+    if kind == NULLREGION {
+        return Ok(());
+    }
+    // SAFETY: GWL_EXSTYLE reads only the enumerated window's style bits.
+    let rtl = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYOUTRTL.0 != 0;
+    let mut append = |r: RECT| {
+        holes.extend(child_partition::region_hole(
+            bounds,
+            (r.left, r.top, r.right, r.bottom),
+            rtl,
+        ));
+    };
+    if kind == SIMPLEREGION {
+        append(box_rect);
+        return Ok(());
+    }
+    struct OwnedRegion(HRGN);
+    impl Drop for OwnedRegion {
+        fn drop(&mut self) {
+            // SAFETY: No other owner uses this region after the query.
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+    // SAFETY: An empty region is a valid destination for GetWindowRgn.
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    anyhow::ensure!(
+        !region.is_invalid(),
+        "could not allocate child window region"
+    );
+    let region = OwnedRegion(region);
+    // SAFETY: GetWindowRgn writes a copy into our owned region.
+    match unsafe { GetWindowRgn(hwnd, region.0) } {
+        NULLREGION => return Ok(()),
+        SIMPLEREGION | COMPLEXREGION => (),
+        _ => {
+            holes.push(bounds);
+            return Ok(());
+        }
+    }
+    // SAFETY: A zero byte count with no buffer queries the required size.
+    let size = unsafe { GetRegionData(region.0, 0, None) };
+    let header_bytes = size_of::<RGNDATAHEADER>();
+    anyhow::ensure!(size as usize >= header_bytes, "invalid child region size");
+    // RGNDATAHEADER and RECT consist entirely of native 32-bit integers.
+    // Back with aligned storage; use slice bounds for every variable-length read.
+    let mut words = Vec::<u32>::new();
+    let count = (size as usize).div_ceil(size_of::<u32>());
+    words.try_reserve_exact(count)?;
+    words.resize(count, 0);
+    // SAFETY: The aligned buffer above holds at least `size` writable bytes.
+    let read = unsafe { GetRegionData(region.0, size, Some(words.as_mut_ptr().cast())) };
+    anyhow::ensure!(
+        read == size && words[0] as usize == header_bytes && words[1] == RDH_RECTANGLES,
+        "invalid child region header"
+    );
+    let header_words = header_bytes / 4;
+    let rect_count = words[2] as usize;
+    anyhow::ensure!(
+        rect_count <= (read as usize - header_bytes) / size_of::<RECT>(),
+        "incomplete child region"
+    );
+    for rect in words[header_words..][..rect_count * 4].chunks_exact(4) {
+        append(RECT {
+            left: rect[0] as i32,
+            top: rect[1] as i32,
+            right: rect[2] as i32,
+            bottom: rect[3] as i32,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-child-windows")]
+impl DirectComposition {
+    fn sync_children(&mut self, parent: HWND, swap_chain: &IDXGISwapChain1) -> Result<()> {
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, POINT, RECT},
+                Graphics::Gdi::ScreenToClient,
+                UI::WindowsAndMessaging::{
+                    EnumChildWindows, GA_PARENT, GW_CHILD, GetAncestor, GetClientRect, GetWindow,
+                    GetWindowRect, IsWindowVisible,
+                },
+            },
+            core::BOOL,
+        };
+
+        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+            // SAFETY: EnumChildWindows calls us synchronously with exclusive access to the Vec.
+            let children = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+            children.push(hwnd);
+            BOOL(1)
+        }
+
+        // SAFETY: Query only the first child of this renderer's HWND.
+        if self.partition.is_none() && unsafe { GetWindow(parent, GW_CHILD) }.is_err() {
+            return Ok(());
+        }
+        let mut client = RECT::default();
+        let mut children: Vec<HWND> = Vec::new();
+        // SAFETY: Both outputs live through the synchronous enumeration.
+        unsafe {
+            GetClientRect(parent, &mut client)?;
+            let _ = EnumChildWindows(
+                Some(parent),
+                Some(collect),
+                LPARAM((&raw mut children) as isize),
+            );
+        }
+        if client.left >= client.right || client.top >= client.bottom {
+            return Ok(());
+        }
+        let mut holes = Vec::new();
+        for child in children {
+            // Ancestors already cover their descendants. A nested child may
+            // extend beyond its parent's bounds, but is clipped by Windows.
+            // SAFETY: These queries do not dereference the HWND in Rust.
+            if unsafe {
+                !IsWindowVisible(child).as_bool() || GetAncestor(child, GA_PARENT) != parent
+            } {
+                continue;
+            }
+            let mut rect = RECT::default();
+            // SAFETY: The rectangle is writable and the API reports invalid handles.
+            unsafe {
+                GetWindowRect(child, &mut rect)?;
+            }
+            let mut upper = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let mut lower = POINT {
+                x: rect.right,
+                y: rect.bottom,
+            };
+            // SAFETY: Both points are writable and in screen coordinates.
+            unsafe {
+                ScreenToClient(parent, &mut upper).ok()?;
+                ScreenToClient(parent, &mut lower).ok()?;
+            }
+            append_child_holes(child, (upper.x, upper.y, lower.x, lower.y), &mut holes)?;
+        }
+        let next = child_partition::visible_area(
+            (client.left, client.top, client.right, client.bottom),
+            &holes,
+        );
+        if next == self.partition {
+            return Ok(());
+        }
+
+        // SAFETY: Build a detached tree on the owning device with the live swap chain.
+        // Advance the cache only after the new root is committed.
+        unsafe {
+            let root = if let Some(rects) = &next {
+                let root = self.comp_device.CreateVisual()?;
+                for &(left, top, right, bottom) in rects {
+                    let leaf = self.comp_device.CreateVisual()?;
+                    leaf.SetContent(swap_chain)?;
+                    let clip = self.comp_device.CreateRectangleClip()?;
+                    clip.SetLeft2(left as f32)?;
+                    clip.SetTop2(top as f32)?;
+                    clip.SetRight2(right as f32)?;
+                    clip.SetBottom2(bottom as f32)?;
+                    leaf.SetClip(&clip)?;
+                    root.AddVisual(&leaf, false, None)?;
+                }
+                root
+            } else {
+                self.comp_visual.clone()
+            };
+            self.comp_target.SetRoot(&root)?;
+            self.comp_device.Commit()?;
+            self.partition = next;
         }
         Ok(())
     }

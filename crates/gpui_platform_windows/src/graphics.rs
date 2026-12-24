@@ -73,6 +73,24 @@ pub(crate) enum GraphicsRenderer {
 }
 
 impl GraphicsRenderer {
+    #[cfg(feature = "native-child-windows")]
+    pub(crate) fn uses_direct_composition(&self) -> bool {
+        match self {
+            Self::D3D11(renderer) => renderer.uses_direct_composition(),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
+    #[cfg(feature = "native-child-windows")]
+    pub(crate) fn sync_native_children(&mut self) -> Result<()> {
+        match self {
+            Self::D3D11(renderer) => renderer.sync_native_children(),
+            #[cfg(test)]
+            Self::Unrendered => Ok(()),
+        }
+    }
+
     #[cfg(feature = "d3d11")]
     pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
         match self {
