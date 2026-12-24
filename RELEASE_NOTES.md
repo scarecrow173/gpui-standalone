@@ -59,7 +59,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - Windows custom non-client chrome pairs captured input outside the window; native caption and resize gestures do not leave an application press outstanding.
 
 - gpui_platform_windows: An activating click sees ordered activation notifications and reports `first_mouse`.
-- gpui_platform_windows: Keep mouse capture until the last button of a chord is released.
+- gpui_platform_windows: Keep mouse capture until the last button of a chord is released, ignoring self-transition capture messages while preserving real capture-transfer cancellation.
 - Windows frame ticks no longer continually invalidate native children, and pending same-thread child paints are serviced when the parent is busy.
 
 - Windows DirectComposition now exposes the parent through clipped and disjoint regions of embedded native windows.

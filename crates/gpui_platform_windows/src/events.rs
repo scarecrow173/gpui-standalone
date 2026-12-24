@@ -102,14 +102,24 @@ impl CaptureButtons {
         old != 0 && next == 0
     }
 
-    // Mechanical extraction of the existing client-down ordering for
-    // the native regression: record the press, then call SetCapture
-    // for every down. The subsequent fix changes this implementation.
+    // SetCapture can synchronously deliver WM_CAPTURECHANGED, even
+    // when the message's destination identifies this same window.
+    // Acquire only when the thread's real owner differs and register
+    // the press only after ownership has been confirmed.
     fn acquire(&self, handle: HWND, button: MouseButton) -> bool {
-        self.press(button);
-        // SAFETY: handle is our live HWND on this UI thread.
-        unsafe { SetCapture(handle) };
-        true
+        // SAFETY: invoked on the window's owning thread, with its live HWND.
+        if unsafe { GetCapture() } != handle {
+            // SAFETY: handle is our live window on this UI thread.
+            unsafe { SetCapture(handle) };
+        }
+        // SAFETY: thread-local capture status; SetCapture's return is
+        // the previous owner and cannot attest this acquisition.
+        if unsafe { GetCapture() } == handle {
+            self.press(button);
+            true
+        } else {
+            false
+        }
     }
 
     fn release(&self, handle: HWND, button: MouseButton) {
@@ -123,8 +133,13 @@ impl CaptureButtons {
         }
     }
 
-    fn capture_changed(&self, _handle: HWND, _gaining: HWND, _current: HWND) -> bool {
-        // Existing behavior: every capture notification clears the ledger.
+    fn capture_changed(&self, handle: HWND, gaining: HWND, current: HWND) -> bool {
+        // WM_CAPTURECHANGED names the new owner, not an unconditional
+        // loss. Confirm a self-transition with the actual thread owner.
+        // An external transition (including null) still cancels once.
+        if gaining == handle && current == handle {
+            return false;
+        }
         self.clear()
     }
 
@@ -1290,11 +1305,7 @@ impl WindowsWindowInner {
         if in_client && let Some(mut func) = self.state.callbacks.input.take() {
             // A custom chrome hitbox is inside the client rectangle despite
             // its NC hit-test code. Take capture before delivering the press.
-            unsafe {
-                SetCapture(handle);
-            }
-            if unsafe { GetCapture() } == handle {
-                self.state.capture_buttons.press(button);
+            if self.state.capture_buttons.acquire(handle, button) {
                 let scale = self.state.scale_factor.get();
                 let count = self.state.click_state.update(
                     button,
