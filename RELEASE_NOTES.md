@@ -50,6 +50,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- Windows nested paint requests defer the frame and preserve next-frame callbacks while the application is borrowed.
+
 - gpui_platform_windows: Respect foreground activation policy instead of injecting system-wide Alt keystrokes.
 - gpui_platform_windows: Preserve the frame callback across duplicate minimized notifications.
 - gpui_platform_windows: Resize the renderer to the restored client extent even if the normal rectangle changed while minimized.

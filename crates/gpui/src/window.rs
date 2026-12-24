@@ -10223,6 +10223,32 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn nested_windows_frame_preserves_callbacks_until_app_is_available(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform = cx.test_window(window.into());
+        let calls = Rc::new(Cell::new(0));
+        window
+            .update(cx, {
+                let calls = calls.clone();
+                move |_, w, _| w.on_next_frame(move |_, _| calls.set(calls.get() + 1))
+            })
+            .unwrap();
+        cx.update(|_| {
+            platform.simulate_frame_request(RequestFrameOptions {
+                force_render: true,
+                require_presentation: true,
+                ..Default::default()
+            })
+        });
+        assert_eq!(calls.get(), 0);
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(calls.get(), 1);
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(calls.get(), 1);
+    }
+
     /// A frame request that arrives while next-frame callbacks are pending
     /// must never strand them: either the frame runs them, or (when the
     /// inactive-window frame-rate throttle defers the frame) the waker fires
