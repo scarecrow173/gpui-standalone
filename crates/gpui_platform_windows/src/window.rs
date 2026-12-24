@@ -2563,6 +2563,8 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     mod input;
+    #[cfg(feature = "native-child-windows")]
+    mod native_child_repaint;
 
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,

@@ -1688,7 +1688,7 @@ impl WindowsWindowInner {
             // invalidates the window again for the requested frame, so the
             // deferred frame still gets drawn, at most one vsync late. A window
             // that stops being presentable keeps the request until it is shown.
-            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            validate_parent_frame(handle);
             self.request_vsync_frame();
             return Some(0);
         };
@@ -1696,8 +1696,7 @@ impl WindowsWindowInner {
         // Validate before the frame. If the vsync worker invalidates the window
         // during the frame, for a frame requested meanwhile, that invalidation
         // must survive to deliver another WM_PAINT.
-        // SAFETY: `handle` is this live window, which is handling a message.
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        validate_parent_frame(handle);
 
         self.state.direct_manipulation.update();
 
@@ -1992,6 +1991,20 @@ pub(super) fn notify_frame_changed(handle: HWND) {
         )
         .log_err();
     }
+}
+
+pub(super) fn validate_parent_frame(parent: HWND) {
+    // Without WS_CLIPCHILDREN, ValidateRect can also erase a child's pending
+    // WM_PAINT. Leave that region for its owner's message loop.
+    // SAFETY: Both calls validate the live parent without dispatching paint messages.
+    let result = unsafe {
+        if cfg!(feature = "native-child-windows") {
+            RedrawWindow(Some(parent), None, None, RDW_VALIDATE | RDW_NOCHILDREN)
+        } else {
+            ValidateRect(Some(parent), None)
+        }
+    };
+    result.ok().log_err();
 }
 
 #[cfg(test)]

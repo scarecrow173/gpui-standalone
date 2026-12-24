@@ -13,7 +13,7 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
+    Graphics::Gdi::{RDW_INVALIDATE, RDW_NOCHILDREN, RedrawWindow},
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW},
 };
@@ -198,9 +198,15 @@ impl VsyncWindows {
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
     ) -> bool {
+        // A GPUI frame must not invalidate an otherwise idle native child.
+        let flags = if cfg!(feature = "native-child-windows") {
+            RDW_INVALIDATE | RDW_NOCHILDREN
+        } else {
+            RDW_INVALIDATE
+        };
         self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
             // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
-            unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }.ok()
+            unsafe { RedrawWindow(Some(hwnd), None, None, flags) }.ok()
         })
     }
 
