@@ -211,7 +211,10 @@ async fn run_probe(
     disable_composition: bool,
 ) -> Result<()> {
     let parent = handle.update(cx, |_, window, _| -> Result<HWND> {
-        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)?.as_raw() else {
+        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)
+            .map_err(|error| anyhow::anyhow!("native window handle unavailable: {error:?}"))?
+            .as_raw()
+        else {
             anyhow::bail!("not a Win32 window");
         };
         Ok(HWND(raw.hwnd.get() as *mut _))
