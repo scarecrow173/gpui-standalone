@@ -3075,6 +3075,17 @@ impl Interactivity {
                     .clone();
 
                 window.on_mouse_event({
+                    let pending = pending_mouse_down.clone();
+                    let clicked = clicked_state.clone();
+                    move |_: &crate::MouseCaptureLostEvent, phase, window, _cx| {
+                        if phase == DispatchPhase::Capture {
+                            pending.borrow_mut().take();
+                            *clicked.borrow_mut() = ElementClickedState::default();
+                            window.refresh();
+                        }
+                    }
+                });
+                window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
                     let has_aux_click_listeners = !aux_click_listeners.is_empty();

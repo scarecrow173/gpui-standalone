@@ -36,6 +36,37 @@ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 #[cfg(feature = "native-child-windows")]
 const NATIVE_CHILD_TIMER_ID: usize = 2;
 
+// Client-area buttons that acquired this HWND's capture, not global key state.
+#[derive(Default)]
+pub(crate) struct CaptureButtons(Cell<u8>);
+
+impl CaptureButtons {
+    fn bit(button: MouseButton) -> u8 {
+        match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+            MouseButton::Navigate(NavigationDirection::Back) => 8,
+            MouseButton::Navigate(NavigationDirection::Forward) => 16,
+        }
+    }
+
+    fn press(&self, button: MouseButton) {
+        self.0.set(self.0.get() | Self::bit(button));
+    }
+
+    fn release_last(&self, button: MouseButton) -> bool {
+        let old = self.0.get();
+        let next = old & !Self::bit(button);
+        self.0.set(next);
+        old != 0 && next == 0
+    }
+
+    fn clear(&self) -> bool {
+        self.0.replace(0) != 0
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -113,6 +144,15 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_CAPTURECHANGED => {
+                if self.state.capture_buttons.clear()
+                    && let Some(mut notify) = self.state.callbacks.mouse_capture_lost.take()
+                {
+                    notify();
+                    self.state.callbacks.mouse_capture_lost.set(Some(notify));
+                }
+                Some(0)
+            }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -500,6 +540,8 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.state.capture_buttons.press(button);
+        // SAFETY: handle is the current window on its owning thread.
         unsafe { SetCapture(handle) };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -516,7 +558,7 @@ impl WindowsWindowInner {
             position: logical_point(x as f32, y as f32, scale_factor),
             modifiers: current_modifiers(),
             click_count,
-            first_mouse: false,
+            first_mouse: self.state.first_click.replace(false),
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -526,11 +568,15 @@ impl WindowsWindowInner {
 
     fn handle_mouse_up_msg(
         &self,
-        _handle: HWND,
+        handle: HWND,
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        unsafe { ReleaseCapture().log_err() };
+        // ReleaseCapture notifies synchronously; clear our button ledger first.
+        // SAFETY: GetCapture/ReleaseCapture operate on this UI thread.
+        if self.state.capture_buttons.release_last(button) && unsafe { GetCapture() } == handle {
+            unsafe { ReleaseCapture().log_err() };
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -815,6 +861,15 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        self.state
+            .first_click
+            .set(wparam.loword() as u32 == WA_CLICKACTIVE);
+        // Core stages this notification without borrowing App in the wndproc,
+        // then applies pending activations in order before its next input.
+        if let Some(mut func) = self.state.callbacks.active_status_change.take() {
+            func(activated);
+            self.state.callbacks.active_status_change.set(Some(func));
+        }
 
         let events = self
             .state
@@ -849,15 +904,6 @@ impl WindowsWindowInner {
                 this.state.callbacks.input.set(Some(func));
             }
         }
-
-        self.executor
-            .spawn(async move {
-                if let Some(mut func) = this.state.callbacks.active_status_change.take() {
-                    func(activated);
-                    this.state.callbacks.active_status_change.set(Some(func));
-                }
-            })
-            .detach();
 
         None
     }
@@ -1117,7 +1163,7 @@ impl WindowsWindowInner {
                 position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
                 modifiers: current_modifiers(),
                 click_count,
-                first_mouse: false,
+                first_mouse: self.state.first_click.replace(false),
             });
             let handled = !func(input).propagate;
             self.state.callbacks.input.set(Some(func));
@@ -1882,5 +1928,28 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::{CaptureButtons, MouseButton};
+
+    #[test]
+    fn capture_lasts_until_every_owned_button_is_up() {
+        let buttons = CaptureButtons::default();
+        for first in MouseButton::all() {
+            for second in MouseButton::all().into_iter().filter(|b| *b != first) {
+                buttons.press(first);
+                buttons.press(second);
+                assert!(!buttons.release_last(first));
+                assert!(!buttons.release_last(first));
+                assert!(buttons.release_last(second));
+            }
+        }
+        buttons.press(MouseButton::Left);
+        assert!(buttons.clear());
+        assert!(!buttons.clear());
+        assert!(!buttons.release_last(MouseButton::Left));
     }
 }
