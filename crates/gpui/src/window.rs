@@ -2516,26 +2516,30 @@ impl Window {
                     .log_err();
             }
         }));
+        #[cfg(target_os = "windows")]
+        let cx_for_activation_queue = cx.pending_activations.clone();
+        #[cfg(target_os = "windows")]
+        platform_window.on_active_status_change(Box::new({
+            let cx = cx.to_async();
+            let pending = cx_for_activation_queue;
+            move |active| {
+                // The native callback may reenter a mutable App update. Enqueue
+                // without borrowing App, preserving order across both windows.
+                let schedule = pending.borrow().is_empty();
+                pending.borrow_mut().push_back((handle, active));
+                if schedule {
+                    cx.spawn(async move |cx| Window::drain_activations(cx))
+                        .detach();
+                }
+            }
+        }));
+        #[cfg(not(target_os = "windows"))]
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.active.set(active);
-                        if active && let Some(tabs) = window.platform_window.tabbed_windows() {
-                            SystemWindowTabController::sync_tab_group(cx, tabs);
-                        }
-                        window.modifiers = window.platform_window.modifiers();
-                        window.capslock = window.platform_window.capslock();
-                        window
-                            .activation_observers
-                            .clone()
-                            .retain(|callback| callback(window, cx));
-
-                        window.bounds_changed(cx);
-                        window.refresh();
-
-                        SystemWindowTabController::update_last_active(cx, window.handle.id);
+                        window.apply_activation(active, cx);
                     })
                     .with_context(|| {
                         format!(
@@ -2606,6 +2610,8 @@ impl Window {
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
+                #[cfg(target_os = "windows")]
+                Window::drain_activations(&mut cx);
                 handle
                     .update(&mut cx, |_, window, cx| {
                         if capture_lost.replace(false) {
@@ -3501,6 +3507,40 @@ impl Window {
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
+    }
+
+    #[cfg(target_os = "windows")]
+    fn drain_activations(cx: &mut crate::AsyncApp) {
+        let Some(app) = cx.app.upgrade() else { return };
+        let Ok(mut app) = app.try_borrow_mut() else {
+            return;
+        };
+        // Drop the RefCell guard before observer callbacks; activation can
+        // synchronously cause another event to be appended by the platform.
+        app.update(|app| {
+            loop {
+                let next = app.pending_activations.borrow_mut().pop_front();
+                let Some((handle, active)) = next else { break };
+                let _ = handle.update(app, |_, window, cx| window.apply_activation(active, cx));
+            }
+        });
+    }
+
+    fn apply_activation(&mut self, active: bool, cx: &mut App) {
+        self.active.set(active);
+        if active && let Some(tabs) = self.platform_window.tabbed_windows() {
+            SystemWindowTabController::sync_tab_group(cx, tabs);
+        }
+        self.modifiers = self.platform_window.modifiers();
+        self.capslock = self.platform_window.capslock();
+        self.activation_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+
+        self.bounds_changed(cx);
+        self.refresh();
+
+        SystemWindowTabController::update_last_active(cx, self.handle.id);
     }
 
     fn display_changed(handle: AnyWindowHandle, cx: &mut App) {

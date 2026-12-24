@@ -558,7 +558,7 @@ impl WindowsWindowInner {
             position: logical_point(x as f32, y as f32, scale_factor),
             modifiers: current_modifiers(),
             click_count,
-            first_mouse: false,
+            first_mouse: self.state.first_click.replace(false),
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -861,6 +861,15 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        self.state
+            .first_click
+            .set(wparam.loword() as u32 == WA_CLICKACTIVE);
+        // Core stages this notification without borrowing App in the wndproc,
+        // then applies pending activations in order before its next input.
+        if let Some(mut func) = self.state.callbacks.active_status_change.take() {
+            func(activated);
+            self.state.callbacks.active_status_change.set(Some(func));
+        }
 
         let events = self
             .state
@@ -895,15 +904,6 @@ impl WindowsWindowInner {
                 this.state.callbacks.input.set(Some(func));
             }
         }
-
-        self.executor
-            .spawn(async move {
-                if let Some(mut func) = this.state.callbacks.active_status_change.take() {
-                    func(activated);
-                    this.state.callbacks.active_status_change.set(Some(func));
-                }
-            })
-            .detach();
 
         None
     }
@@ -1163,7 +1163,7 @@ impl WindowsWindowInner {
                 position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
                 modifiers: current_modifiers(),
                 click_count,
-                first_mouse: false,
+                first_mouse: self.state.first_click.replace(false),
             });
             let handled = !func(input).propagate;
             self.state.callbacks.input.set(Some(func));

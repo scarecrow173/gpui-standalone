@@ -979,6 +979,8 @@ pub struct App {
     hang_monitor: Option<crate::profiler::hang::HangMonitor>,
     pub(crate) entities: EntityMap,
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
+    #[cfg(target_os = "windows")]
+    pub(crate) pending_activations: Rc<RefCell<VecDeque<(AnyWindowHandle, bool)>>>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
@@ -1131,6 +1133,8 @@ impl App {
                 globals_by_type: Default::default(),
                 entities,
                 new_entity_observers: SubscriberSet::new(),
+                #[cfg(target_os = "windows")]
+                pending_activations: Default::default(),
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
