@@ -5,7 +5,7 @@ use super::{DrawCoordinator, validate_parent_frame};
 use crate::WindowsPlatform;
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    App, Application, Bounds, Context, QuitMode, Render, Window, WindowBounds, WindowHandle,
+    Application, Bounds, Context, QuitMode, Render, Window, WindowBounds, WindowHandle,
     WindowOptions, div, prelude::*, px, rgb, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -147,7 +147,7 @@ async fn dirty_during_frame(
     handle.update(cx, |_, window, _| {
         let result = result.clone();
         window.on_next_frame(move |window, _| {
-            let operation = || -> Result<usize> {
+            let mut operation = || -> Result<usize> {
                 if clip {
                     unsafe {
                         // Move and clip without forcing any synchronous paint.
