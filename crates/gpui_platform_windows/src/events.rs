@@ -91,6 +91,35 @@ impl CaptureButtons {
     }
 }
 
+/// Drain only outstanding invalidation on native children owned by this UI
+/// thread. The parent's busy frame pump must not starve a child's WM_PAINT;
+/// external plugin threads/processes retain their own pump and are never
+/// called synchronously from this one.
+#[cfg(feature = "native-child-windows")]
+fn flush_dirty_native_children(parent: HWND) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    unsafe extern "system" fn visit(child: HWND, parent: LPARAM) -> windows::core::BOOL {
+        let parent = HWND(parent.0 as *mut core::ffi::c_void);
+        unsafe {
+            if GetAncestor(child, GA_PARENT) == parent
+                && GetWindowThreadProcessId(child, None) == GetCurrentThreadId()
+                && IsWindowVisible(child).as_bool()
+                && GetUpdateRect(child, None, false).as_bool()
+            {
+                // This does not invalidate a clean window. The window's own
+                // paint procedure performs BeginPaint / EndPaint as usual.
+                let _ = UpdateWindow(child);
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    unsafe {
+        if GetWindow(parent, GW_CHILD).is_ok() {
+            let _ = EnumChildWindows(Some(parent), Some(visit), LPARAM(parent.0 as isize));
+        }
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -1537,6 +1566,9 @@ impl WindowsWindowInner {
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        // No App or renderer borrow is held across the child's window proc.
+        #[cfg(feature = "native-child-windows")]
+        flush_dirty_native_children(handle);
 
         Some(0)
     }

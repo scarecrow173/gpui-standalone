@@ -56,6 +56,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_windows: Coalesce native close requests and evaluate the close veto outside the window procedure; failed evaluation leaves the window open.
 - gpui_platform_windows: An activating click sees ordered activation notifications and reports `first_mouse`.
 - gpui_platform_windows: Keep mouse capture until the last button of a chord is released.
+- Windows frame ticks no longer continually invalidate native children, and pending same-thread child paints are serviced when the parent is busy.
+
 - Windows DirectComposition now exposes the parent through clipped and disjoint regions of embedded native windows.
 
 - gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))

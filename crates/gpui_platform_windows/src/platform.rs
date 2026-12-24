@@ -37,7 +37,7 @@ use windows::{
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
 use crate::*;
 use gpui::*;
-use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
+use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_NOCHILDREN, RedrawWindow};
 
 struct TrackedWindow {
     handle: SafeHwnd,
@@ -508,9 +508,16 @@ impl WindowsPlatform {
                             }
                         }
                         unsafe {
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
+                            // Schedule the GPUI parent, not unrelated native plugin
+                            // paints on every display tick.
+                            RedrawWindow(
+                                Some(hwnd.as_raw()),
+                                None,
+                                None,
+                                RDW_INVALIDATE | RDW_NOCHILDREN,
+                            )
+                            .ok()
+                            .log_err();
                         }
                     }
                 }
