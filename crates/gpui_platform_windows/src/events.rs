@@ -75,6 +75,22 @@ impl CaptureButtons {
         }
     }
 
+    fn contains(&self, button: MouseButton) -> bool {
+        self.0.get() & Self::bit(button) != 0
+    }
+
+    fn first_pressed(&self) -> Option<MouseButton> {
+        [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Navigate(NavigationDirection::Back),
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ]
+        .into_iter()
+        .find(|button| self.contains(*button))
+    }
+
     fn press(&self, button: MouseButton) {
         self.0.set(self.0.get() | Self::bit(button));
     }
@@ -198,12 +214,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_CAPTURECHANGED => {
-                if self.state.capture_buttons.clear()
-                    && let Some(mut notify) = self.state.callbacks.mouse_capture_lost.take()
-                {
-                    notify();
-                    self.state.callbacks.mouse_capture_lost.set(Some(notify));
-                }
+                self.cancel_captured_gesture();
                 Some(0)
             }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
@@ -1189,6 +1200,15 @@ impl WindowsWindowInner {
         drag_area
     }
 
+    fn cancel_captured_gesture(&self) {
+        if self.state.capture_buttons.clear()
+            && let Some(mut notify) = self.state.callbacks.mouse_capture_lost.take()
+        {
+            notify();
+            self.state.callbacks.mouse_capture_lost.set(Some(notify));
+        }
+    }
+
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
         self.restore_cursor_after_hide();
@@ -1203,7 +1223,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            pressed_button: None,
+            pressed_button: self.state.capture_buttons.first_pressed(),
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;
@@ -1219,31 +1239,56 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            let scale_factor = self.state.scale_factor.get();
-            let mut cursor_point = POINT {
-                x: lparam.signed_loword().into(),
-                y: lparam.signed_hiword().into(),
-            };
-            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-            let physical_point = point(DevicePixels(cursor_point.x), DevicePixels(cursor_point.y));
-            let click_count = self.state.click_state.update(button, physical_point);
-
-            let input = PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-                modifiers: current_modifiers(),
-                click_count,
-                first_mouse: self.state.first_click.replace(false),
-            });
-            let handled = !func(input).propagate;
-            self.state.callbacks.input.set(Some(func));
-
-            if handled {
-                return Some(0);
-            }
-        } else {
+        let mut cursor = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
         };
+        let mut client = RECT::default();
+        // The OS-decorated caption and resize borders can enter a modal loop
+        // which never returns an up. They are not application click targets.
+        let in_client = unsafe {
+            ScreenToClient(handle, &mut cursor).as_bool()
+                && GetClientRect(handle, &mut client).is_ok()
+                && PtInRect(&client, cursor).as_bool()
+        };
+        if in_client && let Some(mut func) = self.state.callbacks.input.take() {
+            // A custom chrome hitbox is inside the client rectangle despite
+            // its NC hit-test code. Take capture before delivering the press.
+            unsafe {
+                SetCapture(handle);
+            }
+            if unsafe { GetCapture() } == handle {
+                self.state.capture_buttons.press(button);
+                let scale = self.state.scale_factor.get();
+                let count = self.state.click_state.update(
+                    button,
+                    point(DevicePixels(cursor.x), DevicePixels(cursor.y)),
+                );
+                let handled = !func(PlatformInput::MouseDown(MouseDownEvent {
+                    button,
+                    position: logical_point(cursor.x as f32, cursor.y as f32, scale),
+                    modifiers: current_modifiers(),
+                    click_count: count,
+                    first_mouse: self.state.first_click.replace(false),
+                }))
+                .propagate;
+                self.state.callbacks.input.set(Some(func));
+                if handled {
+                    return Some(0);
+                }
+                // The application declined ownership. End the offered gesture
+                // as a cancellation, not a click, before entering DefWindowProc.
+                self.cancel_captured_gesture();
+                if unsafe { GetCapture() } == handle {
+                    unsafe { ReleaseCapture().log_err() };
+                }
+            } else {
+                self.state.callbacks.input.set(Some(func));
+            }
+        } else if !in_client {
+            // A native initial click is not carried into the next client click.
+            self.state.first_click.set(false);
+        }
 
         // Since these are handled in handle_nc_mouse_up_msg we must prevent the default window proc
         if button == MouseButton::Left {
@@ -1266,27 +1311,35 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            let scale_factor = self.state.scale_factor.get();
-
-            let mut cursor_point = POINT {
+        if self.state.capture_buttons.contains(button) {
+            let mut cursor = POINT {
                 x: lparam.signed_loword().into(),
                 y: lparam.signed_hiword().into(),
             };
-            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-            let input = PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-                modifiers: current_modifiers(),
-                click_count: 1,
-            });
-            let handled = !func(input).propagate;
-            self.state.callbacks.input.set(Some(func));
-
-            if handled {
+            if unsafe { ScreenToClient(handle, &mut cursor) }.as_bool() {
+                // The client and NC up paths share the same chord ledger. Use
+                // the original signed client pixel coordinates without narrowing.
+                if self.state.capture_buttons.release_last(button)
+                    && unsafe { GetCapture() } == handle
+                {
+                    unsafe { ReleaseCapture().log_err() };
+                }
+                if let Some(mut func) = self.state.callbacks.input.take() {
+                    let scale = self.state.scale_factor.get();
+                    func(PlatformInput::MouseUp(MouseUpEvent {
+                        button,
+                        position: logical_point(cursor.x as f32, cursor.y as f32, scale),
+                        modifiers: current_modifiers(),
+                        click_count: self.state.click_state.current_count.get(),
+                    }));
+                    self.state.callbacks.input.set(Some(func));
+                }
                 return Some(0);
             }
-        } else {
+            self.cancel_captured_gesture();
+            if unsafe { GetCapture() } == handle {
+                unsafe { ReleaseCapture().log_err() };
+            }
         }
 
         let last_pressed = self.state.nc_button_pressed.take();
@@ -2008,6 +2061,18 @@ fn notify_frame_changed(handle: HWND) {
 #[cfg(test)]
 mod capture_tests {
     use super::{CaptureButtons, MouseButton};
+
+    #[test]
+    fn nc_move_reports_the_owned_chord_and_cancel_clears_it() {
+        let buttons = CaptureButtons::default();
+        buttons.press(MouseButton::Middle);
+        buttons.press(MouseButton::Left);
+        assert_eq!(buttons.first_pressed(), Some(MouseButton::Left));
+        assert!(!buttons.release_last(MouseButton::Left));
+        assert_eq!(buttons.first_pressed(), Some(MouseButton::Middle));
+        assert!(buttons.clear());
+        assert_eq!(buttons.first_pressed(), None);
+    }
 
     #[test]
     fn capture_lasts_until_every_owned_button_is_up() {

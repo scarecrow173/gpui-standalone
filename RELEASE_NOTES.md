@@ -54,6 +54,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_windows: Preserve the frame callback across duplicate minimized notifications.
 - gpui_platform_windows: Resize the renderer to the restored client extent even if the normal rectangle changed while minimized.
 - gpui_platform_windows: Coalesce native close requests and evaluate the close veto outside the window procedure; failed evaluation leaves the window open.
+- Windows custom non-client chrome pairs captured input outside the window; native caption and resize gestures do not leave an application press outstanding.
+
 - gpui_platform_windows: An activating click sees ordered activation notifications and reports `first_mouse`.
 - gpui_platform_windows: Keep mouse capture until the last button of a chord is released.
 - Windows frame ticks no longer continually invalidate native children, and pending same-thread child paints are serviced when the parent is busy.
