@@ -33,3 +33,22 @@ pub(super) fn visible_area(client: Rect, holes: &[Rect]) -> Option<Vec<Rect>> {
     }
     (parts.as_slice() != [client]).then_some(parts)
 }
+
+/// Convert a window-relative region rectangle to the GPUI parent's physical
+/// client pixels. HWND regions are relative to the whole window, not its client.
+pub(super) fn region_hole(child: Rect, region: Rect, rtl: bool) -> Option<Rect> {
+    let (x, y, r, b) = child;
+    let (l, t, right, bottom) = region;
+    let (l, right) = if rtl {
+        (r.saturating_sub(right), r.saturating_sub(l))
+    } else {
+        (x.saturating_add(l), x.saturating_add(right))
+    };
+    let clipped = (
+        l.max(x),
+        y.saturating_add(t).max(y),
+        right.min(r),
+        y.saturating_add(bottom).min(b),
+    );
+    (clipped.0 < clipped.2 && clipped.1 < clipped.3).then_some(clipped)
+}

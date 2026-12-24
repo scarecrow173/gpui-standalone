@@ -44,3 +44,33 @@ fn clips_are_disjoint_and_cover_exactly_the_visible_pixels() {
         }
     }
 }
+
+#[test]
+fn shaped_child_exposes_clipped_band_and_space_between_rectangles() {
+    let parent = (0, 0, 20, 20);
+    let child = (4, 3, 14, 13);
+    let shape = [(0, 0, 5, 4), (0, 6, 5, 15)];
+    for rtl in [false, true] {
+        let holes: Vec<_> = shape
+            .iter()
+            .filter_map(|&r| child_partition::region_hole(child, r, rtl))
+            .collect();
+        let visible = visible_area(parent, &holes).unwrap();
+        for x in 0..20 {
+            for y in 0..20 {
+                let on_child = (if rtl {
+                    (9..14).contains(&x)
+                } else {
+                    (4..9).contains(&x)
+                }) && ((3..7).contains(&y) || (9..13).contains(&y));
+                assert_eq!(
+                    visible
+                        .iter()
+                        .any(|&(l, t, r, b)| l <= x && x < r && t <= y && y < b),
+                    !on_child
+                );
+            }
+        }
+    }
+    assert!(child_partition::region_hole(child, (0, 0, 0, 10), false).is_none());
+}
