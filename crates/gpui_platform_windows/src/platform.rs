@@ -2158,10 +2158,12 @@ mod tests {
             System::Variant::VARIANT,
             UI::{
                 Accessibility::{
-                    CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_HasKeyboardFocusPropertyId,
+                    CUIAutomation, IUIAutomation, TreeScope_Subtree,
+                    UIA_HasKeyboardFocusPropertyId, UiaRootObjectId,
                 },
                 WindowsAndMessaging::{
                     PostQuitMessage, SendMessageW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE,
+                    WM_GETOBJECT,
                 },
             },
         };
@@ -2231,6 +2233,16 @@ mod tests {
                             // Let the activation tasks run while the adapter is still busy,
                             // without recursively polling the foreground executor.
                             let _in_use = inner.hold_accessibility_adapter();
+                            // UI Automation can synchronously request the root while AccessKit is busy.
+                            // SAFETY: The window is still open and the query carries no pointers.
+                            unsafe {
+                                SendMessageW(
+                                    HWND(hwnd as _),
+                                    WM_GETOBJECT,
+                                    Some(WPARAM(0)),
+                                    Some(LPARAM(UiaRootObjectId as isize)),
+                                )
+                            };
                             activate(WA_INACTIVE);
                             cx.spawn(async |_| {}).await;
                             activate(WA_ACTIVE);
