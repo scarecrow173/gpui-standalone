@@ -1810,6 +1810,7 @@ impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
         options: WindowOptions,
+        #[cfg_attr(not(windows), allow(unused_variables))] client_size: Option<Size<Pixels>>,
         cx: &mut App,
     ) -> Result<Self> {
         let WindowOptions {
@@ -1868,6 +1869,20 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
+        #[cfg(windows)]
+        if let Some(size) = client_size {
+            anyhow::ensure!(
+                kind == crate::WindowKind::Normal
+                    && matches!(window_bounds, WindowBounds::Windowed(_)),
+                "initial client size requires a normal windowed window"
+            );
+            anyhow::ensure!(
+                [size.width, size.height]
+                    .into_iter()
+                    .all(|v| v.0.is_finite() && v.0 > 0.),
+                "initial client dimensions must be finite and positive"
+            );
+        }
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -1890,6 +1905,11 @@ impl Window {
                 use_display_p3,
             },
         )?;
+
+        #[cfg(windows)]
+        if let Some(size) = client_size {
+            platform_window.set_initial_client_size(size)?;
+        }
 
         #[cfg(target_os = "macos")]
         {

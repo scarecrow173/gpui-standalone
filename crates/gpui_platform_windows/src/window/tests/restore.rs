@@ -107,7 +107,11 @@ fn pixels(hwnd: HWND, (width, height): (i32, i32)) -> Result<[COLORREF; 2]> {
     }
 }
 
-async fn frame(cx: &mut gpui::AsyncApp, handle: WindowHandle<Markers>, label: &str) -> Result<()> {
+async fn frame<V: Render + 'static>(
+    cx: &mut gpui::AsyncApp,
+    handle: WindowHandle<V>,
+    label: &str,
+) -> Result<()> {
     let (send, receive) = oneshot::channel();
     handle.update(cx, |_, window, _| {
         window.refresh();
@@ -120,6 +124,156 @@ async fn frame(cx: &mut gpui::AsyncApp, handle: WindowHandle<Markers>, label: &s
         _ = cx.background_executor().timer(Duration::from_secs(4)).fuse() =>
             anyhow::bail!("{label}: fresh GPUI frame not delivered"),
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct Geometry {
+    frame: Bounds<gpui::DevicePixels>,
+    viewport: gpui::Size<gpui::DevicePixels>,
+    client: (i32, i32),
+}
+
+fn geometry(window: &Window) -> Geometry {
+    let scale = window.scale_factor();
+    let mut rect = RECT::default();
+    // SAFETY: The root and first draw run on the owner thread before the HWND is shown.
+    unsafe { GetClientRect(window_hwnd(window), &mut rect) }.unwrap();
+    Geometry {
+        frame: window.bounds().to_device_pixels(scale),
+        viewport: window.viewport_size().to_device_pixels(scale),
+        client: (rect.right, rect.bottom),
+    }
+}
+
+struct InitialView(Geometry, Option<Geometry>);
+
+impl Render for InitialView {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.1.get_or_insert_with(|| geometry(window));
+        div().size_full()
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and D3D11; run in a separate process"]
+fn initial_client_size() -> Result<()> {
+    let _desktop = WindowsPlatform::lock_desktop_for_test();
+    let platform = Rc::new(WindowsPlatform::new(false)?);
+    let outcome = Rc::new(Cell::new(None));
+    Application::with_platform(platform.clone())
+        .with_quit_mode(QuitMode::Explicit)
+        .run({
+            let outcome = outcome.clone();
+            move |cx| {
+                cx.spawn(async move |cx| {
+                    outcome.set(Some(check_initial_sizes(cx, platform).await));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        });
+    outcome.take().context("GPUI exited before observation")?
+}
+
+async fn check_initial_sizes(cx: &mut gpui::AsyncApp, platform: Rc<WindowsPlatform>) -> Result<()> {
+    let failed = cx
+        .update(|cx| {
+            cx.open_window_with_client_size(
+                WindowOptions {
+                    focus: false,
+                    ..Default::default()
+                },
+                size(px(f32::MAX), px(560.)),
+                |_, _| -> gpui::Entity<InitialView> { panic!("unexpected root on sizing failure") },
+            )
+        })
+        .await;
+    ensure!(failed.is_err() && cx.update(|cx| cx.windows().is_empty()));
+    let mut failures = Vec::new();
+    for (label, width, height, custom, opt_in, minimum) in [
+        ("outer", 840., 560., false, false, None),
+        ("normal", 1280., 800., false, true, None),
+        ("positioned", 840., 560., false, true, None),
+        ("custom", 840., 560., true, true, None),
+        (
+            "minimum",
+            400.,
+            300.,
+            false,
+            true,
+            Some(size(px(480.), px(360.))),
+        ),
+    ] {
+        let requested = size(px(width), px(height));
+        let bounds = Bounds::new(gpui::point(px(47.), px(53.)), requested);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: (!custom).then(gpui::TitlebarOptions::default),
+            window_min_size: minimum,
+            focus: false,
+            ..Default::default()
+        };
+        let build = move |window: &mut Window, cx: &mut gpui::App| {
+            cx.new(|_| InitialView(geometry(window), None))
+        };
+        let handle = cx
+            .update(|cx| {
+                if opt_in {
+                    cx.open_window_with_client_size(options, requested, build)
+                } else {
+                    cx.open_window(options, build)
+                }
+            })
+            .await?;
+        let (hwnd, scale) = handle.update(cx, |_, w, _| (window_hwnd(w), w.scale_factor()))?;
+        let inner = platform.window_for_test(hwnd).context("missing HWND")?;
+        ensure!(matches!(
+            *inner.state.renderer.borrow(),
+            GraphicsRenderer::D3D11(_)
+        ));
+        let expected = bounds.to_device_pixels(scale);
+        let expected_client = minimum.unwrap_or(requested).to_device_pixels(scale);
+        for phase in ["stable", "restore1", "restore2"] {
+            if phase != "stable" {
+                // SAFETY: Only minimize and restore our own nonactivating HWND.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    ensure!(IsIconic(hwnd).as_bool());
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            frame(cx, handle, phase).await?;
+            ensure!(
+                client(hwnd)?
+                    == (
+                        inner.state.client_size.get().width.0,
+                        inner.state.client_size.get().height.0
+                    )
+            );
+            let ok = handle.update(cx, |view, w, _| {
+                let now = geometry(w);
+                eprintln!(
+                    "{label} {phase} scale={scale} root={:?} first={:?} now={now:?}",
+                    view.0, view.1
+                );
+                view.1.as_ref() == Some(&view.0)
+                    && now == view.0
+                    && now.frame.origin == expected.origin
+                    && now.client == (now.viewport.width.0, now.viewport.height.0)
+                    && if opt_in {
+                        now.viewport == expected_client
+                    } else {
+                        now.frame.size == expected.size
+                    }
+            })?;
+            if !ok {
+                failures.push((label, phase));
+            }
+        }
+        handle.update(cx, |_, w, _| w.remove_window())?;
+    }
+    ensure!(failures.is_empty(), "geometry mismatch: {failures:?}");
+    Ok(())
 }
 
 async fn check_scene(

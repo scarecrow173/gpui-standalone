@@ -1369,6 +1369,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// This differs from the size of [`Self::bounds`] when the bounds include a
     /// frame, such as a native titlebar on macOS or Windows.
     fn content_size(&self) -> Size<Pixels>;
+    /// Establishes the client size before GPUI installs callbacks or builds the root.
+    #[cfg(windows)]
+    fn set_initial_client_size(&mut self, size: Size<Pixels>) -> Result<()> {
+        anyhow::ensure!(
+            self.content_size() == size,
+            "this backend cannot change the initial client size"
+        );
+        Ok(())
+    }
     /// Requests a new size for the content area without requesting a move.
     ///
     /// The size has the same meaning as [`Self::content_size`].

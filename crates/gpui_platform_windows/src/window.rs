@@ -1206,6 +1206,52 @@ impl PlatformWindow for WindowsWindow {
         self.state.content_size()
     }
 
+    fn set_initial_client_size(&mut self, size: Size<Pixels>) -> Result<()> {
+        let state = &self.state;
+        let size = state.min_size.map_or(size, |min| size.max(&min));
+        let size = size.to_device_pixels(self.scale_factor());
+        if state.client_size.get() == size {
+            return Ok(());
+        }
+        let (left, top, right, bottom) = state.border_offset.sides();
+        let extent = |client: i32, leading: i32, trailing: i32| {
+            anyhow::ensure!(client > 0, "empty initial client dimension");
+            client
+                .checked_add(leading)
+                .and_then(|v| v.checked_add(trailing))
+                .context("initial window dimension overflow")
+        };
+        let width = extent(size.width.0, left, right)?;
+        let height = extent(size.height.0, top, bottom)?;
+        // SAFETY: The newly registered HWND is still hidden on its owner thread.
+        // No renderer borrow crosses the synchronous WM_SIZE callback.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .context("unable to set initial window content size")?;
+        anyhow::ensure!(self.is_registered(), "window closed during initial sizing");
+        // WM_SIZE normally synchronized both geometry and renderer already.
+        let previous = state.client_size.get();
+        if previous == size {
+            return Ok(());
+        }
+        let actual = state
+            .sync_geometry()
+            .context("unable to measure initial client")?;
+        if actual != previous {
+            state.renderer.borrow_mut().resize(actual);
+        }
+        Ok(())
+    }
+
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.inner.clone();
         let size = size.to_device_pixels(self.scale_factor());

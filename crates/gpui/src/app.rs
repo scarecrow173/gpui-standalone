@@ -156,7 +156,7 @@ impl ApplicationHandle {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> Result<WindowHandle<V>> {
-        self.try_update(|cx| cx.open_window_sync(options, build_root_view))?
+        self.try_update(|cx| cx.open_window_sync(options, None, build_root_view))?
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
@@ -1678,17 +1678,43 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        self.open_window_task(options, None, build_root_view)
+    }
+
+    /// Opens a normal, windowed Windows window with a requested client size in
+    /// logical pixels. The frame origin comes from `options`; the root view and
+    /// first layout see the actual size after DPI rounding and native constraints.
+    ///
+    /// Other window kinds and maximized or fullscreen bounds return an error.
+    /// Cancellation works as in [`Self::open_window`].
+    #[cfg(windows)]
+    pub fn open_window_with_client_size<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        client_size: crate::Size<Pixels>,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        self.open_window_task(options, Some(client_size), build_root_view)
+    }
+
+    fn open_window_task<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        client_size: Option<crate::Size<Pixels>>,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
         if self.resources.quitting.get() {
             return Task::ready(Err(AppAccessError::Quitting.into()));
         }
         self.spawn(async move |cx: &mut AsyncApp| {
-            cx.try_update(|cx| cx.open_window_sync(options, build_root_view))?
+            cx.try_update(|cx| cx.open_window_sync(options, client_size, build_root_view))?
         })
     }
 
     fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
+        client_size: Option<crate::Size<Pixels>>,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
         if self.resources.quitting.get() {
@@ -1697,7 +1723,7 @@ impl App {
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
-            match Window::new(handle.into(), options, cx) {
+            match Window::new(handle.into(), options, client_size, cx) {
                 Ok(mut window) => {
                     cx.window_update_stack.push(WindowUpdateEntry {
                         window_id: id,
