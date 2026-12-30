@@ -11,7 +11,7 @@ set -euo pipefail
 native_linux=false     # tests, Clippy, doctests and API docs on Linux
 native_macos=false     # tests and Clippy on macOS
 native_windows=false   # tests and Clippy on Windows
-miri=false      # Miri on the scheduler
+miri=false      # Miri on gpui_scheduler and gpui
 deps=false      # cargo-shear, license checks and dependency review
 scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
 linux=false     # window tests and isolated backend checks
@@ -59,7 +59,7 @@ classify() {
         docs/* | website/*) ;;
         .github/workflows/check_docs.yml | .github/workflows/deploy_docs.yml) ;;
 
-        crates/gpui_scheduler/*) miri=true; natives; platforms ;;
+        crates/gpui/src/* | crates/gpui/Cargo.toml | crates/gpui/build.rs | crates/gpui_scheduler/*) miri=true; natives; platforms ;;
 
         # Manifests and build scripts are resolved and compiled on every
         # host, even for a crate whose source is gated to one platform.
@@ -73,7 +73,7 @@ classify() {
 
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
         crates/gpui_platform_ios/*) backend=ios ;;
-        .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
+        .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh | .github/scripts/random-seed-tests.sh) ;;
 
         # The visual tests run in visual.yml instead of on pull requests, but
         # Clippy still checks the crate on every host.
@@ -107,7 +107,7 @@ classify() {
         .agents/* | .claude/*) ;;
 
         # Only `style` reads these, and it always runs.
-        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos) ;;
+        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos | script/check-non-exhaustive) ;;
         clippy.toml) natives; test_workspace=true ;;
 
         # Scripts that CI runs request the jobs that run them. Any other

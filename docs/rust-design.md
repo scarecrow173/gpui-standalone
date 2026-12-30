@@ -90,6 +90,22 @@ unspecified option, including future ones. Use `..other` when it wants to
 preserve everything else. Neither fits a conversion that must account for
 every field.
 
+### Marking a type non-exhaustive
+
+Don't use `#[non_exhaustive]`. It lets a crate add a variant or field
+without breaking the code that depends on it. After an upgrade, the new case
+falls into `_` or `..` and that code misses the functionality without a
+diagnostic. GPUI prefers the build to break.
+
+The attribute has no effect in the crate that defines the type. Every other
+crate has to write `_` or `..` to match or destructure it. That includes
+GPUI's platform backends, which are separate crates, and applications. CI
+rejects the attribute with `./script/check-non-exhaustive`.
+
+Adding a variant or a public field is then a breaking change. Say in the
+[release note](../release_notes/README.md) what to add to existing matches
+or struct literals.
+
 ### Adding a platform capability
 
 A default method returning `None` makes an unexamined backend look like

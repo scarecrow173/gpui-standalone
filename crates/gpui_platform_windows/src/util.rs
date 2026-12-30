@@ -11,6 +11,7 @@ use windows::{
         Graphics::Dwm::*,
         System::{
             Com::{COINIT, CoInitializeEx, CoUninitialize},
+            Ole::{OleInitialize, OleUninitialize},
             SystemInformation::OSVERSIONINFOW,
         },
         UI::WindowsAndMessaging::*,
@@ -216,5 +217,24 @@ impl Drop for ComApartment {
     fn drop(&mut self) {
         // SAFETY: `new` initialized COM on this thread.
         unsafe { CoUninitialize() };
+    }
+}
+
+/// Initializes OLE on the current thread for as long as the guard lives.
+pub(crate) struct OleApartment(PhantomData<*const ()>);
+
+impl OleApartment {
+    pub(crate) fn new() -> windows::core::Result<Self> {
+        // SAFETY: the matching `OleUninitialize` runs on drop, and the guard is
+        // `!Send`, so it runs on the thread that initialized OLE.
+        unsafe { OleInitialize(None)? };
+        Ok(Self(PhantomData))
+    }
+}
+
+impl Drop for OleApartment {
+    fn drop(&mut self) {
+        // SAFETY: `new` initialized OLE on this thread.
+        unsafe { OleUninitialize() };
     }
 }

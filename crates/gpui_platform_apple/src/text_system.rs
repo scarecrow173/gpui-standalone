@@ -21,8 +21,8 @@ use core_text::{
     font::{CTFont, CTFontNameSpecifier},
     font_collection::CTFontCollectionRef,
     font_descriptor::{
-        CTFontDescriptor, kCTFontOrientationDefault, kCTFontSlantTrait, kCTFontSymbolicTrait,
-        kCTFontWeightTrait, kCTFontWidthTrait,
+        CTFontDescriptor, CTFontTraits, kCTFontOrientationDefault, kCTFontSlantTrait,
+        kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
@@ -422,6 +422,25 @@ fn font_smoothing_allowed_by_user() -> bool {
     })
 }
 
+/// Whether a font reports every trait that `FontKitFont::properties` unwraps as a number.
+fn has_numeric_traits(traits: &CTFontTraits) -> bool {
+    // SAFETY: These are immutable string constants Core Text exports.
+    let required = unsafe {
+        [
+            kCTFontSymbolicTrait,
+            kCTFontWidthTrait,
+            kCTFontWeightTrait,
+            kCTFontSlantTrait,
+        ]
+    };
+    required.into_iter().all(|key| {
+        // `CFDictionary::get` panics when the key is missing.
+        traits
+            .find(key)
+            .is_some_and(|value| value.instance_of::<CFNumber>())
+    })
+}
+
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
@@ -484,25 +503,7 @@ impl AppleTextSystemState {
             // We've seen a number of panics in production caused by calling font.properties()
             // which unwraps a downcast to CFNumber. This is an attempt to avoid the panic,
             // and to try and identify the incalcitrant font.
-            let traits = native_font.all_traits();
-            if unsafe {
-                !(traits
-                    .get(kCTFontSymbolicTrait)
-                    .downcast::<CFNumber>()
-                    .is_some()
-                    && traits
-                        .get(kCTFontWidthTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontWeightTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontSlantTrait)
-                        .downcast::<CFNumber>()
-                        .is_some())
-            } {
+            if !has_numeric_traits(&native_font.all_traits()) {
                 log::error!(
                     "Failed to read traits for font {full_name:?} (PostScript name {postscript_name:?})"
                 );
@@ -938,7 +939,9 @@ impl AppleTextSystemState {
                 }
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
-                    position: point(position.x as f32, position.y as f32).map(px),
+                    // CoreText positions glyphs with y growing upwards, while GPUI positions
+                    // grow downwards.
+                    position: point(position.x as f32, -(position.y as f32)).map(px),
                     index: ix_converter.utf8_ix,
                     is_emoji: self.is_color_glyph(font_id, GlyphId(glyph_id.into())),
                 });
@@ -1135,15 +1138,54 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_SIZED_FONTS;
+    use super::{MAX_SIZED_FONTS, has_numeric_traits};
     use crate::AppleTextSystem;
-    use core_foundation::base::TCFType;
-    use core_text::font::CTFontNameSpecifier;
+    use core_foundation::{
+        base::{CFType, TCFType},
+        dictionary::CFDictionary,
+        number::CFNumber,
+        string::CFString,
+    };
+    use core_text::{
+        font::CTFontNameSpecifier,
+        font_descriptor::{
+            kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
+        },
+    };
     use gpui::{
         DevicePixels, FontFallbacks, FontRun, FontWeight, PlatformTextSystem, RenderGlyphParams,
         font, point, px,
     };
     use std::{borrow::Cow, sync::Arc};
+
+    #[test]
+    fn test_fonts_with_missing_or_malformed_traits_are_rejected() {
+        // SAFETY: These are immutable string constants Core Text exports.
+        let keys = unsafe {
+            [
+                kCTFontSymbolicTrait,
+                kCTFontWidthTrait,
+                kCTFontWeightTrait,
+                kCTFontSlantTrait,
+            ]
+            .map(|key| CFString::wrap_under_get_rule(key))
+        };
+        let traits = keys.map(|key| (key, CFNumber::from(0).into_CFType()));
+        let accepts = |traits: &[(CFString, CFType)]| {
+            has_numeric_traits(&CFDictionary::from_CFType_pairs(traits))
+        };
+        assert!(accepts(&traits));
+
+        for index in 0..traits.len() {
+            let mut missing = traits.to_vec();
+            missing.remove(index);
+            assert!(!accepts(&missing));
+
+            let mut malformed = traits.clone();
+            malformed[index].1 = CFString::new("0").into_CFType();
+            assert!(!accepts(&malformed));
+        }
+    }
 
     #[test]
     fn test_font_data_reopens_the_selected_face() {

@@ -1,8 +1,8 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    SharedString, SystemNotification, SystemNotificationResponse, Task, WindowAppearance, WindowId,
-    WindowParams,
+    ForegroundExecutor, ForegroundSession, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, SharedString, SystemNotification, SystemNotificationResponse, Task,
+    WindowAppearance, WindowId, WindowParams,
     platform::{
         HeadlessRendererFn,
         test::{TestDisplay, TestWindow, window::TestWindowState},
@@ -11,7 +11,6 @@ use crate::{
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui_util::collections::FxHashMap;
-use parking_lot::Mutex;
 #[cfg(target_os = "windows")]
 use smallvec::SmallVec;
 use std::{
@@ -33,19 +32,24 @@ use simulation::TestPrompts;
 
 /// In-memory windowing backend for GPUI tests and benchmarks.
 pub struct TestPlatform {
+    /// Cancels the app's remaining foreground tasks when the platform is dropped,
+    /// as the native backends do. `None` if the creator owns the session.
+    _foreground_session: Option<ForegroundSession>,
     platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
     quit_callback: super::QuitCallback,
+    system_appearance: Cell<WindowAppearance>,
+    appearance_override: Cell<Option<WindowAppearance>>,
 
-    windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
+    windows: RefCell<BTreeMap<WindowId, Weak<RefCell<TestWindowState>>>>,
     active_window: Cell<Option<AnyWindowHandle>>,
     pub(crate) menu_command_state:
         RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
-    active_cursor: Mutex<CursorStyle>,
+    active_cursor: Cell<CursorStyle>,
     cursor_visible: Cell<bool>,
-    clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
+    clipboards: RefCell<FxHashMap<ClipboardKind, ClipboardItem>>,
     #[cfg(any(test, feature = "test-support"))]
     prompts: RefCell<TestPrompts>,
     opened_url: RefCell<Option<String>>,
@@ -79,21 +83,31 @@ struct TestSystemNotifications {
 impl TestPlatform {
     #[cfg(test)]
     pub(crate) fn new(foreground_executor: ForegroundExecutor) -> Rc<Self> {
-        Self::with_resources(foreground_executor, Arc::new(crate::NoopTextSystem), None)
+        Self::with_resources(
+            foreground_executor,
+            None,
+            Arc::new(crate::NoopTextSystem),
+            None,
+        )
     }
 
+    /// `foreground_session` is the session behind `foreground_executor`, if the
+    /// platform should own it.
     pub(crate) fn with_resources(
         foreground_executor: ForegroundExecutor,
+        foreground_session: Option<ForegroundSession>,
         text_system: Arc<dyn PlatformTextSystem>,
         headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
+            _foreground_session: foreground_session,
             platform_info: Cell::new(crate::PlatformInfo {
                 os: std::cfg_select! {
                     target_os = "macos" => { crate::OperatingSystem::Mac }
                     target_os = "windows" => { crate::OperatingSystem::Windows }
                     target_os = "linux" => { crate::OperatingSystem::Linux }
                     target_os = "freebsd" => { crate::OperatingSystem::FreeBsd }
+                    target_os = "illumos" => { crate::OperatingSystem::Illumos }
                     target_os = "ios" => { crate::OperatingSystem::Ios }
                     target_os = "android" => { crate::OperatingSystem::Android }
                     target_family = "wasm" => {
@@ -109,6 +123,7 @@ impl TestPlatform {
                         target_os = "windows",
                         target_os = "linux",
                         target_os = "freebsd",
+                        target_os = "illumos",
                         target_os = "ios",
                         target_os = "android"
                     ) => { crate::PlatformTarget::Native }
@@ -117,6 +132,8 @@ impl TestPlatform {
             }),
             foreground_executor,
             quit_callback: Default::default(),
+            system_appearance: Cell::new(WindowAppearance::Light),
+            appearance_override: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
@@ -181,7 +198,6 @@ impl TestPlatform {
             .map(TestWindow::from_state)
     }
 
-    #[cfg(feature = "bench-support")]
     pub(crate) fn windows(&self) -> Vec<TestWindow> {
         self.windows
             .borrow()
@@ -189,6 +205,14 @@ impl TestPlatform {
             .filter_map(Weak::upgrade)
             .map(TestWindow::from_state)
             .collect()
+    }
+
+    /// Applies the current appearance to every open window.
+    fn update_window_appearances(&self) {
+        let appearance = self.window_appearance();
+        for window in self.windows() {
+            window.set_appearance(appearance);
+        }
     }
 
     fn pending_frames(&self) -> Vec<WindowId> {
@@ -399,15 +423,29 @@ impl Platform for TestPlatform {
             })
             .or_else(|| self.primary_display())
             .unwrap_or_else(|| Rc::new(TestDisplay::new()));
-        let window = TestWindow::new(handle, params, self.weak.clone(), display, renderer);
+        let window = TestWindow::new(
+            handle,
+            params,
+            self.weak.clone(),
+            display,
+            self.window_appearance(),
+            renderer,
+        );
         self.windows
             .borrow_mut()
-            .insert(handle.window_id(), Rc::downgrade(&window.0));
+            .insert(handle.window_id(), Rc::downgrade(&window.state));
         Ok(Box::new(window))
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        WindowAppearance::Light
+        self.appearance_override
+            .get()
+            .unwrap_or_else(|| self.system_appearance.get())
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.appearance_override.set(appearance);
+        self.update_window_appearances();
     }
 
     fn open_url(&self, url: &str) {
@@ -547,7 +585,7 @@ impl Platform for TestPlatform {
     }
 
     fn set_cursor_style(&self, style: crate::CursorStyle) {
-        *self.active_cursor.lock() = style;
+        self.active_cursor.set(style);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -563,11 +601,11 @@ impl Platform for TestPlatform {
     }
 
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
-        self.clipboards.lock().get(&kind).cloned()
+        self.clipboards.borrow().get(&kind).cloned()
     }
 
     fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
-        self.clipboards.lock().insert(kind, item);
+        self.clipboards.borrow_mut().insert(kind, item);
     }
 
     fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {

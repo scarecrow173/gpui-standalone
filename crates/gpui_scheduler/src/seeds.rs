@@ -1,13 +1,39 @@
 use std::env;
 
-pub(crate) fn env_seed() -> Option<u64> {
+/// The seed in `$SEED`, if set.
+///
+/// This is intended for use by GPUI's test harness and generally should not be used
+/// directly.
+#[doc(hidden)]
+pub fn env_seed() -> Option<u64> {
     env::var("SEED")
         .ok()
         .map(|seed| seed.parse().expect("invalid SEED variable as integer"))
 }
 
-/// Returns the seeds a randomized `#[gpui::test]` or `#[gpui::bench]` runs with, in
-/// order, and whether there is more than one.
+/// The seed for a test that runs once: `$SEED`, or `0` if unset.
+///
+/// This is intended for use by GPUI's test harness and generally should not be used
+/// directly.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub fn default_seed() -> u64 {
+    env_seed().unwrap_or(0)
+}
+
+/// Whether to print each seed before running it. `$SCHEDULER_NONINTERACTIVE` turns
+/// this off. Failing seeds are always printed.
+///
+/// This is intended for use by GPUI's test harness and generally should not be used
+/// directly.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub fn print_seed_progress() -> bool {
+    !gpui_util::env_flag("SCHEDULER_NONINTERACTIVE")
+}
+
+/// Returns the seeds a randomized `TestRuntime::many`, `#[gpui::test]` or
+/// `#[gpui::bench]` runs with, in order, and whether there is more than one.
 ///
 /// With `$SEED` set, runs `$SEED..$SEED + iterations` and ignores `explicit_seeds`.
 /// Otherwise runs `0..iterations` followed by `explicit_seeds`, except that the

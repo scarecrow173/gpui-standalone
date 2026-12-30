@@ -18,8 +18,14 @@ workspace = true
 path = "src/gpui_platform_apple.rs"
 doctest = false
 
+[[test]]
+name = "foreground_session"
+path = "tests/foreground_session.rs"
+harness = false
+
 [features]
 default = []
+test-support = ["gpui/test-support"]
 font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry"]
 
 [dependencies]
@@ -53,6 +59,10 @@ thiserror.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+# `tests/foreground_session.rs` uses `AppleForegroundSession::with_slice_budget`, and
+# `cargo test --workspace` doesn't enable features on its own.
+gpui_platform_apple = { workspace = true, features = ["test-support"] }
+libtest-mimic = "0.8.2"
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin", "aarch64-apple-ios"]

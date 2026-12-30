@@ -41,7 +41,7 @@ use std::{ffi::CStr, ops::Range};
 
 pub(crate) use display::*;
 pub(crate) use display_link::*;
-pub(crate) use gpui_platform_apple::{AppleActivity, AppleDispatcher, main_thread_marker};
+pub(crate) use gpui_platform_apple::{AppleActivity, main_thread_marker};
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;

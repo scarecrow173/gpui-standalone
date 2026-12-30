@@ -223,7 +223,7 @@ async fn exercise(cx: &mut AsyncApp, platform: Rc<WindowsPlatform>, case: Case) 
                 invalidate(other)?;
                 paint(other)?;
             } else {
-                cx.update_window(sibling.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+                cx.update_window(sibling.into(), |_, w, cx| w.draw(cx))?;
             }
             outer.result.take().context("outer render did not run")??;
         }

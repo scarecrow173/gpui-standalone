@@ -12,13 +12,17 @@ use crate::desktop;
 
 const CHILD: &str = "GPUI_LIFECYCLE_SCENARIO";
 const COMPLETED: &str = "GPUI shutdown completed";
+const PANIC: &str = "a panic with windows open";
 
 #[derive(Clone, Copy)]
 enum Scenario {
     QuitWithOpenWindows,
     LastWindowClosed,
     ExplicitQuit,
+    PanicWithOpenWindows,
     Headless,
+    HeadlessForeground,
+    BackgroundAwaiters,
 }
 
 impl Scenario {
@@ -27,7 +31,12 @@ impl Scenario {
             Self::QuitWithOpenWindows => "quit_releases_open_windows_and_awaits_observers",
             Self::LastWindowClosed => "closing_only_the_last_window_quits",
             Self::ExplicitQuit => "explicit_quit_allows_reopening_after_last_close",
+            Self::PanicWithOpenWindows => "panic_with_open_windows_exits_with_its_status",
             Self::Headless => "headless_windows_draw_and_resize",
+            Self::HeadlessForeground => {
+                "foreground_tasks_run_for_off_thread_wakes_bursts_and_idle_work"
+            }
+            Self::BackgroundAwaiters => "quit_leaves_awaiters_of_foreground_tasks_pending",
         }
     }
 }
@@ -37,7 +46,10 @@ pub(crate) fn run() {
         Scenario::QuitWithOpenWindows,
         Scenario::LastWindowClosed,
         Scenario::ExplicitQuit,
+        Scenario::PanicWithOpenWindows,
         Scenario::Headless,
+        Scenario::HeadlessForeground,
+        Scenario::BackgroundAwaiters,
     ];
     if let Some(name) = env::var_os(CHILD) {
         let scenario = scenarios
@@ -46,8 +58,12 @@ pub(crate) fn run() {
             .expect("unknown scenario");
         let mode = match scenario {
             Scenario::Headless => return crate::headless::run_child(COMPLETED),
+            Scenario::HeadlessForeground => return crate::foreground::run_child(COMPLETED),
+            Scenario::BackgroundAwaiters => return crate::awaiters::run_child(COMPLETED),
             Scenario::LastWindowClosed => QuitMode::LastWindowClosed,
-            Scenario::QuitWithOpenWindows | Scenario::ExplicitQuit => QuitMode::Explicit,
+            Scenario::QuitWithOpenWindows
+            | Scenario::ExplicitQuit
+            | Scenario::PanicWithOpenWindows => QuitMode::Explicit,
         };
         desktop::application(mode).run(move |cx| {
             desktop::check_compositor(cx);
@@ -66,10 +82,17 @@ pub(crate) fn run() {
                 async_io::block_on(run_child(scenario))
             })
             .with_ignored_flag(match scenario {
-                Scenario::Headless => false,
+                Scenario::Headless
+                | Scenario::HeadlessForeground
+                | Scenario::BackgroundAwaiters => false,
                 Scenario::QuitWithOpenWindows
                 | Scenario::LastWindowClosed
                 | Scenario::ExplicitQuit => desktop::skip_without_display(),
+                // AppKit and Win32 call back through frames a panic can't unwind.
+                Scenario::PanicWithOpenWindows => {
+                    cfg!(any(target_os = "macos", target_os = "windows"))
+                        || desktop::skip_without_display()
+                }
             })
         })
         .collect();
@@ -93,11 +116,26 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
     // Require evidence from inside the shutdown future as well as a clean exit.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let completions = stdout.lines().filter(|line| *line == COMPLETED).count();
-    if !output.status.success() || completions != 1 {
+    // Unwinding drops the application without shutting it down first. A driver that
+    // crashes on the way out would replace the panic's status with a signal.
+    // A failed assertion exits with the same status, so look for this panic.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (code, expected) = match scenario {
+        Scenario::PanicWithOpenWindows if !stderr.contains(PANIC) => {
+            return Err(format!("child never reached its panic\n{stderr}").into());
+        }
+        Scenario::PanicWithOpenWindows => (101, 0),
+        Scenario::QuitWithOpenWindows
+        | Scenario::LastWindowClosed
+        | Scenario::ExplicitQuit
+        | Scenario::Headless
+        | Scenario::HeadlessForeground
+        | Scenario::BackgroundAwaiters => (0, 1),
+    };
+    if output.status.code() != Some(code) || completions != expected {
         return Err(format!(
-            "child exited with {}; expected one shutdown completion, got {completions}\n{stdout}\n{}",
+            "child exited with {}, expected status {code}; expected {expected} shutdown completions, got {completions}\n{stdout}\n{stderr}",
             output.status,
-            String::from_utf8_lossy(&output.stderr)
         )
         .into());
     }
@@ -152,7 +190,10 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             (second, 0)
         }
         Scenario::QuitWithOpenWindows => (open(cx, hidden()).await, 2),
-        Scenario::Headless => unreachable!("runs in its own application"),
+        Scenario::PanicWithOpenWindows => (open(cx, popup).await, 2),
+        Scenario::Headless | Scenario::HeadlessForeground | Scenario::BackgroundAwaiters => {
+            unreachable!("runs in its own application")
+        }
     };
     if !matches!(scenario, Scenario::QuitWithOpenWindows) {
         // Callbacks run before presentation. Keep the surviving or reopened
@@ -207,7 +248,12 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
                 window.on_next_frame(|_, _| {});
                 cx.quit();
             }
-            Scenario::Headless => unreachable!("runs in its own application"),
+            // The panic takes the window being updated with it, and leaves the other
+            // for the application to drop.
+            Scenario::PanicWithOpenWindows => panic!("{PANIC}"),
+            Scenario::Headless | Scenario::HeadlessForeground | Scenario::BackgroundAwaiters => {
+                unreachable!("runs in its own application")
+            }
         })
         .unwrap();
 }

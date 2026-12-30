@@ -33,7 +33,20 @@ pub(crate) fn run_child(completed: &'static str) {
             cx.spawn(async move |cx| {
                 exercise(cx).await;
                 cx.update(|cx| {
+                    let ran_before_quit = std::rc::Rc::new(std::cell::Cell::new(false));
+                    cx.foreground_executor()
+                        .spawn({
+                            let ran_before_quit = ran_before_quit.clone();
+                            async move {
+                                ran_before_quit.set(true);
+                            }
+                        })
+                        .detach();
                     cx.on_app_quit(move |cx| {
+                        assert!(
+                            ran_before_quit.get(),
+                            "foreground work spawned before quit must run before shutdown"
+                        );
                         assert_eq!(cx.windows().len(), 1);
                         let executor = cx.background_executor().clone();
                         async move {

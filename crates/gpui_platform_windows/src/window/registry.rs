@@ -195,7 +195,7 @@ impl VsyncWindows {
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
-        signal_at: Option<gpui_scheduler::Instant>,
+        signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
     ) -> bool {
         // A GPUI frame must not invalidate an otherwise idle native child.
@@ -213,7 +213,7 @@ impl VsyncWindows {
     pub(super) fn request_frames_with(
         &self,
         worker: &VsyncWorker,
-        signal_at: Option<gpui_scheduler::Instant>,
+        signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
         mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
     ) -> bool {

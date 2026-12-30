@@ -5,9 +5,11 @@ are removed.
 
 ## Own the test scheduler with `TestRuntime`
 
-Tests that use `#[gpui::test]`, `#[gpui::property_test]`,
-`TestScheduler::once` or `TestScheduler::many` don't need code changes. If you
-create a scheduler yourself, replace:
+Tests that use `#[gpui::test]` or `#[gpui::property_test]` don't need code
+changes for this. `TestScheduler::once` and `TestScheduler::many` are
+deprecated in favor of `TestRuntime::once` and `TestRuntime::many`, whose
+closures [receive a `TestDriver`](#local-session). If you create a scheduler
+yourself, replace:
 
 ```rust
 let scheduler = Arc::new(TestScheduler::new(config));
@@ -19,23 +21,24 @@ with a runtime that lives until the end of the test:
 
 ```rust
 let runtime = TestRuntime::new(config);
-let scheduler = runtime.scheduler().clone();
+let driver = runtime.driver().clone();
 // ...
 runtime.finish();
 ```
 
 `finish` also panics if the scheduler saw nondeterministic activity. Dropping
 the runtime only cancels tasks. Executors that outlive it can still read the
-clock, but tasks spawned on them are cancelled without running. Don't await a
-task that another thread spawned through a `SendLocalExecutor` or on a dedicated
-session after that, because it never finishes. Replace
+clock, but tasks spawned on them are cancelled without running. Awaiting a task
+of a cancelled session panics, including one that another thread spawned through
+a `SendLocalExecutor` or on a dedicated session, so await `task.fallible()` where
+a task can outlive the runtime. Replace
 `scheduler.drain_tasks()` with dropping the runtime. Don't drop the runtime
-early, as in `TestRuntime::new(config).scheduler().foreground()`.
+early, as in `TestRuntime::new(config).driver().foreground()`.
 
 A context from `TestAppContext::single()` or `TestAppContext::builder()` owns
 its scheduler together with its clones and `new_app()` peers. Keep one of them
 while the test needs tasks to run. An `ApplicationHandle`, executor or task
-isn't enough. A context built using `with_scheduler` doesn't own the scheduler,
+isn't enough. A context built using `with_driver` doesn't own the scheduler,
 so keep the original owner alive. `VisualTestAppContext` and its clones also own
 their scheduler.
 
@@ -45,10 +48,10 @@ runtime and must call `finish` after shutting down their apps.
 
 ```rust
 let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(seed));
-let platform = VisualTestPlatform::new(platform, runtime.scheduler().foreground().into());
+let platform = VisualTestPlatform::new(platform, runtime.driver().foreground().into());
 ```
 
-Running a scheduler or creating a local executor for it, such as with
-`foreground()`, now panics on a thread other than the one that created it. To
-submit work from another thread, create the executor on the test's thread and
-send its `to_send()` handle.
+Running tasks and creating a local executor, such as with `foreground()`, now
+go through the [`TestDriver`](#local-session). It is `!Send`, so neither can
+happen on a thread other than the test's. To submit work from another thread,
+create the executor on the test's thread and send its `to_send()` handle.

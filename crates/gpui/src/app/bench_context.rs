@@ -14,9 +14,10 @@ use hdrhistogram::Histogram;
 
 use crate::{
     AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
-    BackgroundExecutor, Bounds, Context, Empty, Entity, ForegroundExecutor, GpuStats,
-    GpuStatsUnsupported, HeadlessRendererFactory, Pixels, PlatformTextSystem, Render, Size, Task,
-    ThreadedDispatcher, Window, WindowBounds, WindowContext, WindowOptions,
+    BackgroundExecutor, Bounds, Coalesced, Context, Empty, Entity, ForegroundExecutor,
+    ForegroundSession, GpuStats, GpuStatsUnsupported, HeadlessRendererFactory, Pixels,
+    PlatformTextSystem, Render, Size, Task, ThreadedDispatcher, Window, WindowBounds,
+    WindowContext, WindowOptions,
     platform::{HeadlessRendererFn, TestPlatform},
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -561,6 +562,7 @@ fn take_gpu_stats(platform: &TestPlatform) -> Vec<GpuStats> {
 #[cfg(test)]
 fn run_task_to_completion<Output>(
     dispatcher: &ThreadedDispatcher,
+    session: &ForegroundSession<Coalesced>,
     foreground_executor: &ForegroundExecutor,
     task: Task<Output>,
 ) -> Output
@@ -577,7 +579,7 @@ where
         })
         .detach();
 
-    dispatcher.run_until(|| output.borrow_mut().take())
+    dispatcher.run_until(session, || output.borrow_mut().take())
 }
 
 /// A GPUI app context for Criterion benchmarks.
@@ -588,6 +590,7 @@ where
 /// `Bencher` API.
 #[derive(Clone)]
 pub struct BenchAppContext<'a, 'measurement> {
+    foreground_session: Rc<ForegroundSession<Coalesced>>,
     app: ApplicationHandle,
     platform: Rc<TestPlatform>,
     dispatcher: Arc<ThreadedDispatcher>,
@@ -627,9 +630,11 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_session = Rc::new(dispatcher.foreground_session());
+        let foreground_executor = foreground_session.executor();
         let platform = TestPlatform::with_resources(
             foreground_executor,
+            None,
             text_system,
             headless_renderer_factory,
         );
@@ -644,6 +649,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             .run_embedded(|_| {});
 
         Self {
+            foreground_session,
             app,
             platform,
             dispatcher,
@@ -693,8 +699,10 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// animations alone do not keep this method running.
     pub fn run_until_idle(&self) {
         let dispatcher = &self.dispatcher;
-        dispatcher.run_until_idle_with(|| {
+        let session = &self.foreground_session;
+        dispatcher.run_until_idle_with(session, || {
             let ran_tasks = dispatcher.run_ready_main_tasks_with(
+                session,
                 || true,
                 || {
                     self.dispatch_pending_frames(|| true);
@@ -722,7 +730,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             self.run_until_idle();
             self.update(|_| ());
             self.dispatch_pending_frames(|| true);
-            if self.dispatcher.is_idle() {
+            if self.dispatcher.is_idle(&self.foreground_session) {
                 return;
             }
         }
@@ -735,7 +743,9 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// does not wait for a final presentation; renderer sessions do that explicitly.
     pub fn run_until<R>(&self, ready: impl FnMut() -> Option<R>) -> R {
         self.dispatcher
-            .run_until_with_frames(ready, || self.dispatch_pending_frames(|| true))
+            .run_until_with_frames(&self.foreground_session, ready, || {
+                self.dispatch_pending_frames(|| true)
+            })
     }
 
     /// Creates a collector observing foreground journal entries recorded
@@ -912,6 +922,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let mut benchmark = || {
             iterations += 1;
             dispatcher.run_ready_main_tasks_with(
+                &self.foreground_session,
                 || true,
                 || {
                     self.dispatch_pending_frames(|| true);
@@ -1020,9 +1031,13 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                         break;
                     }
                     if can_poll() {
-                        dispatcher.run_ready_main_tasks_with(&can_poll, || {
-                            dispatch_frames(&benchmark_context);
-                        });
+                        dispatcher.run_ready_main_tasks_with(
+                            &benchmark_context.foreground_session,
+                            &can_poll,
+                            || {
+                                dispatch_frames(&benchmark_context);
+                            },
+                        );
                         if !can_poll() {
                             continue;
                         }
@@ -1116,9 +1131,10 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     /// Runs GPUI benchmark teardown.
     ///
-    /// Cancels any timers still armed on the shared dispatcher and drains the
-    /// work that cancellation unblocks so they can't fire during a later
-    /// benchmark; assumes no other `BenchAppContext` is live on this thread.
+    /// Cancels the foreground tasks that are still waiting, then any timers
+    /// still armed on the shared dispatcher, and drains the background work
+    /// that unblocks so none of it can run during a later benchmark; assumes
+    /// no other `BenchAppContext` is live on this thread.
     pub fn teardown(mut self) {
         self.run_until_idle();
         self.update(|cx| {
@@ -1127,14 +1143,19 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         self.run_until_idle();
 
         let dispatcher = &self.dispatcher;
+        let session = &self.foreground_session;
 
+        // Foreground tasks can refer to the app, so they go first, as they do
+        // when a platform shuts down. Otherwise the timers cancelled below
+        // would wake some of them to run without it.
+        session.close();
         drop(self.app);
 
         for _ in 0..100 {
             if dispatcher.cancel_pending_timers() == 0 {
                 return;
             }
-            dispatcher.run_until_idle();
+            dispatcher.run_until_idle(session);
         }
         panic!(
             "benchmark teardown kept scheduling timers: {}",
@@ -1255,7 +1276,7 @@ impl WindowContext for BenchWindowContext<'_, '_> {
 mod tests {
     #[cfg(feature = "test-support")]
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::{rc::Rc, sync::Arc};
+    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     use super::*;
     use crate::PlatformHeadlessRenderer;
@@ -1354,7 +1375,8 @@ mod tests {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_session = dispatcher.foreground_session();
+        let foreground_executor = foreground_session.executor();
 
         let trace_scope = TraceScope::start(journal.collector());
 
@@ -1363,7 +1385,7 @@ mod tests {
         let task = foreground_executor.spawn(async move {
             std::thread::sleep(Duration::from_millis(60));
         });
-        run_task_to_completion(&dispatcher, &foreground_executor, task);
+        run_task_to_completion(&dispatcher, &foreground_session, &foreground_executor, task);
 
         let events = trace_scope.finish();
         assert!(
@@ -1403,7 +1425,8 @@ mod tests {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_session = dispatcher.foreground_session();
+        let foreground_executor = foreground_session.executor();
 
         // Polls shorter than `TASK_POLL_FLOOR` are folded into a summary
         // rather than recorded as task polls, so each poll here sleeps past it.
@@ -1415,7 +1438,12 @@ mod tests {
         let setup_task = foreground_executor.spawn(async move {
             std::thread::sleep(poll_duration);
         });
-        run_task_to_completion(&dispatcher, &foreground_executor, setup_task);
+        run_task_to_completion(
+            &dispatcher,
+            &foreground_session,
+            &foreground_executor,
+            setup_task,
+        );
 
         // Task polls are timed with the system clock, so compare when polls
         // started rather than how long they took, which depends on the machine.
@@ -1425,7 +1453,12 @@ mod tests {
         let measured_task = foreground_executor.spawn(async move {
             std::thread::sleep(poll_duration);
         });
-        run_task_to_completion(&dispatcher, &foreground_executor, measured_task);
+        run_task_to_completion(
+            &dispatcher,
+            &foreground_session,
+            &foreground_executor,
+            measured_task,
+        );
 
         let events = trace_scope.finish();
         let task_poll_starts: Vec<_> = events
@@ -1749,10 +1782,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn teardown_cancels_parked_foreground_tasks_while_the_app_is_alive() {
+        let _trace_test_guard = TraceTestGuard::new();
+        let platform = bench_platform(None, Arc::new(crate::NoopTextSystem::new()));
+        let report = BenchReport::default();
+        let name = "teardown_cancels_parked_foreground_tasks_while_the_app_is_alive";
+
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        let teardowns = Rc::new(Cell::new(0));
+        criterion.bench_function(name, |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some(name),
+                bencher,
+                report.clone(),
+            );
+            cx.bench_task(|cx| cx.foreground_executor().spawn(async {}));
+
+            let app = Rc::downgrade(&cx.app.cell);
+            let app_alive_at_drop = Rc::new(Cell::new(None));
+            let polled_after_timer = Rc::new(Cell::new(false));
+            // Teardown cancels the timer, which wakes this task.
+            let timer = cx.background_executor().timer(Duration::from_secs(3600));
+            cx.foreground_executor()
+                .spawn({
+                    let on_drop = gpui_util::defer({
+                        let app_alive_at_drop = app_alive_at_drop.clone();
+                        move || app_alive_at_drop.set(Some(app.strong_count() > 0))
+                    });
+                    let polled_after_timer = polled_after_timer.clone();
+                    async move {
+                        let _on_drop = on_drop;
+                        timer.await;
+                        polled_after_timer.set(true);
+                    }
+                })
+                .detach();
+            cx.run_until_idle();
+            assert_eq!(app_alive_at_drop.get(), None);
+
+            cx.teardown();
+            assert!(!polled_after_timer.get());
+            assert_eq!(app_alive_at_drop.get(), Some(true));
+            teardowns.set(teardowns.get() + 1);
+        });
+        assert!(teardowns.get() > 0);
+    }
+
+    #[test]
     #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn task_completion_supports_non_send_foreground_output() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_session = dispatcher.foreground_session();
+        let foreground_executor = foreground_session.executor();
         let background_executor = foreground_executor.background_executor();
         let (sender, receiver) = futures::channel::oneshot::channel();
 
@@ -1770,7 +1859,8 @@ mod tests {
             task_output
         });
 
-        let output = run_task_to_completion(&dispatcher, &foreground_executor, task);
+        let output =
+            run_task_to_completion(&dispatcher, &foreground_session, &foreground_executor, task);
         assert!(
             Rc::ptr_eq(&output, &expected_output),
             "task runner should preserve non-Send foreground output"

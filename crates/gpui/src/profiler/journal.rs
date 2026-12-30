@@ -13,16 +13,19 @@
 //! boundaries from elapsed time or from incidental event kinds such as draws.
 
 use gpui_util::collections::FxHashMap;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
+use std::rc::{Rc, Weak};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
-use gpui_scheduler::{Clock, Instant};
+use gpui_scheduler::{Clock, Instant, LocalSession, NotifyMode};
 use gpui_util::ResultExt;
 
 use super::{ActionTiming, FrameTiming, PresentTiming, TaskTiming, ViewTiming};
@@ -437,28 +440,61 @@ impl FrameSnapshot {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ForegroundRunnableCounter(Arc<AtomicUsize>);
+trait PendingTurnsProbe {
+    fn has_pending_turns(&self) -> bool;
+}
 
-impl ForegroundRunnableCounter {
+impl<M: NotifyMode> PendingTurnsProbe for LocalSession<M> {
+    fn has_pending_turns(&self) -> bool {
+        self.pending_turns() > 0
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ForegroundRunnables {
+    sessions: Rc<RefCell<Vec<Weak<dyn PendingTurnsProbe>>>>,
+    #[cfg(test)]
+    simulated_pending: Rc<Cell<usize>>,
+}
+
+impl ForegroundRunnables {
     fn new() -> Self {
-        Self(Arc::new(AtomicUsize::new(0)))
+        Self::default()
     }
 
-    pub(crate) fn queued(&self) {
-        self.0.fetch_add(1, Ordering::Release);
+    fn register<M: NotifyMode>(&self, session: &Rc<LocalSession<M>>) {
+        let probe = Rc::downgrade(session) as Weak<dyn PendingTurnsProbe>;
+        self.sessions.borrow_mut().push(probe);
     }
 
+    #[cfg(test)]
+    fn queued(&self) {
+        self.simulated_pending.set(self.simulated_pending.get() + 1);
+    }
+
+    #[cfg(test)]
     fn finished(&self) {
-        let _ = self
-            .0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            });
+        self.simulated_pending
+            .set(self.simulated_pending.get().saturating_sub(1));
     }
 
     fn has_runnables(&self) -> bool {
-        self.0.load(Ordering::Acquire) > 0
+        #[cfg(test)]
+        if self.simulated_pending.get() > 0 {
+            return true;
+        }
+        let Ok(mut sessions) = self.sessions.try_borrow_mut() else {
+            return false;
+        };
+        let mut has_pending = false;
+        sessions.retain(|weak| match weak.upgrade() {
+            Some(session) => {
+                has_pending |= session.has_pending_turns();
+                true
+            }
+            None => false,
+        });
+        has_pending
     }
 }
 
@@ -481,7 +517,7 @@ impl WindowFrameState {
 }
 
 struct ForegroundJournalWriter {
-    foreground_runnables: ForegroundRunnableCounter,
+    foreground_runnables: ForegroundRunnables,
     publisher: JournalPublisher,
     /// The clock of the app recording to this journal, which timestamps the
     /// entries the journal stamps itself.
@@ -501,7 +537,7 @@ struct ForegroundJournalWriter {
 
 impl ForegroundJournalWriter {
     fn new(
-        foreground_runnables: ForegroundRunnableCounter,
+        foreground_runnables: ForegroundRunnables,
         publisher: JournalPublisher,
         executor: gpui_scheduler::BackgroundExecutor,
     ) -> Self {
@@ -746,11 +782,15 @@ impl ForegroundJournalWriter {
 }
 
 thread_local! {
-    static FOREGROUND_RUNNABLES: ForegroundRunnableCounter = ForegroundRunnableCounter::new();
+    static FOREGROUND_RUNNABLES: ForegroundRunnables = ForegroundRunnables::new();
     static FOREGROUND_JOURNAL: RefCell<Option<ForegroundJournalWriter>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn foreground_runnable_counter() -> ForegroundRunnableCounter {
+pub(crate) fn register_foreground_session<M: NotifyMode>(session: &Rc<LocalSession<M>>) {
+    FOREGROUND_RUNNABLES.with(|runnables| runnables.register(session));
+}
+
+fn foreground_runnables() -> ForegroundRunnables {
     FOREGROUND_RUNNABLES.with(Clone::clone)
 }
 
@@ -760,7 +800,7 @@ pub(crate) fn foreground_runnable_counter() -> ForegroundRunnableCounter {
 /// that multiple `App`s on one thread (tests) share one journal. It keeps the
 /// first app's clock, which the others share since they share its scheduler.
 pub(crate) fn install_foreground_journal(executor: &BackgroundExecutor) -> ForegroundJournal {
-    let foreground_runnables = foreground_runnable_counter();
+    let foreground_runnables = foreground_runnables();
     FOREGROUND_JOURNAL.with(|journal| {
         let mut journal = journal.borrow_mut();
         if let Some(journal) = journal.as_ref() {
@@ -815,7 +855,7 @@ pub(crate) fn install_test_foreground_journal(
     pending_capacity: usize,
     executor: gpui_scheduler::BackgroundExecutor,
 ) -> (ForegroundJournal, TestForegroundJournalGuard) {
-    let foreground_runnables = foreground_runnable_counter();
+    let foreground_runnables = foreground_runnables();
     let (handle, publisher) = ForegroundJournal::new(capacity, pending_capacity, executor.clone());
     let previous = FOREGROUND_JOURNAL.with(|journal| {
         journal.borrow_mut().replace(
@@ -1056,7 +1096,6 @@ pub(crate) fn end_foreground_turn() {
 }
 
 pub(crate) fn record_task_poll(timing: TaskTiming) {
-    FOREGROUND_RUNNABLES.with(ForegroundRunnableCounter::finished);
     with_journal(|journal| {
         journal.detect_suspend(timing.end.0);
         if journal.power_interrupted_since(timing.start) {
@@ -1626,7 +1665,7 @@ mod tests {
             FrameSkipReason::InactiveFrameRateLimit,
             FrameSkipReason::ThermalFrameRateLimit,
         ] {
-            let (mut writer, mut collector) = test_journal(ForegroundRunnableCounter::new());
+            let (mut writer, mut collector) = test_journal(ForegroundRunnables::new());
             writer.begin_turn();
             writer.record_frame_pending(window_id, start);
             writer.record_event(ForegroundEvent::Input(InputTiming {
@@ -1679,7 +1718,7 @@ mod tests {
     fn idle_refreshes_seal_nothing_and_keep_polls_folded() {
         let start = Instant::now();
         let window_id = WindowId::from(1);
-        let (mut writer, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut writer, mut collector) = test_journal(ForegroundRunnables::new());
         for refresh in 0..3u32 {
             let at = start + Duration::from_millis(16) * refresh;
             writer.begin_turn();
@@ -1884,7 +1923,7 @@ mod tests {
 
     #[test]
     fn visibility_and_power_changes_clear_pending_frames() {
-        let (mut writer, _) = test_journal(ForegroundRunnableCounter::new());
+        let (mut writer, _) = test_journal(ForegroundRunnables::new());
         let start = Instant::now();
         let first = WindowId::from(1);
         let second = WindowId::from(2);
@@ -1980,7 +2019,7 @@ mod tests {
     #[test]
     fn outermost_turn_seals_no_frame_work_when_idle() {
         let start = Instant::now();
-        let counter = ForegroundRunnableCounter::new();
+        let counter = ForegroundRunnables::new();
         let (mut journal, mut collector) = test_journal(counter);
         let events = [
             ForegroundEvent::Input(InputTiming {
@@ -2021,7 +2060,7 @@ mod tests {
     #[test]
     fn nested_turns_only_seal_after_the_outermost_turn() {
         let start = Instant::now();
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         let action = ForegroundEvent::Action(ActionTiming {
             name: "test.action",
             start,
@@ -2057,7 +2096,7 @@ mod tests {
     #[test]
     fn an_immediately_ready_runnable_prevents_an_idle_boundary_between_polls() {
         let start = Instant::now();
-        let counter = ForegroundRunnableCounter::new();
+        let counter = ForegroundRunnables::new();
         let (mut journal, mut collector) = test_journal(counter.clone());
         counter.queued();
         counter.queued();
@@ -2093,7 +2132,7 @@ mod tests {
     fn a_pending_frame_prevents_idle_until_presentation() {
         let start = Instant::now();
         let window_id = WindowId::from(0xD17A);
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         journal.record_frame_pending(window_id, start);
         journal.begin_turn();
         journal.record_event(ForegroundEvent::Input(InputTiming {
@@ -2126,7 +2165,7 @@ mod tests {
         let start = Instant::now();
         let presented_at = start + Duration::from_millis(1);
         let window_id = WindowId::from(0xD17B);
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         journal.record_frame_pending(window_id, start);
         journal.begin_turn();
         journal.record_present(presentation_timing(window_id, presented_at), None);
@@ -2178,7 +2217,7 @@ mod tests {
     fn an_expired_frame_no_longer_blocks_idle_boundaries() {
         let start = Instant::now();
         let window_id = WindowId::from(0xDEA2);
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         journal.record_frame_pending(window_id, start);
 
         let blocked_end = start + Duration::from_millis(20);
@@ -2216,7 +2255,7 @@ mod tests {
     fn closing_a_window_unblocks_idle_boundaries() {
         let start = Instant::now();
         let window_id = WindowId::from(0xDEA7);
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         journal.record_frame_pending(window_id, start);
         journal.record_window_closed(window_id, start + Duration::from_millis(1));
 
@@ -2242,7 +2281,7 @@ mod tests {
         let start = Instant::now();
         let first_window = WindowId::from(0xDEA5);
         let second_window = WindowId::from(0xDEA6);
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         journal.record_frame_pending(first_window, start);
         journal.record_frame_pending(second_window, start + Duration::from_millis(100));
         journal.record_present(
@@ -2292,7 +2331,7 @@ mod tests {
             end: start + Duration::from_millis(6),
             caused_invalidation: false,
         };
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
 
         journal.fold_small_poll(first);
         journal.fold_small_poll(second);
@@ -2327,7 +2366,7 @@ mod tests {
         let start = Instant::now();
         let window_id = WindowId::from(0xDEA9);
         let poll = task_timing(start, start + Duration::from_micros(50));
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         journal.fold_small_poll(poll);
         journal.record_frame_pending(window_id, poll.end.0);
 
@@ -2359,7 +2398,7 @@ mod tests {
     #[test]
     fn sparse_small_polls_are_discarded_when_the_foreground_returns_to_idle() {
         let start = Instant::now();
-        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let (mut journal, mut collector) = test_journal(ForegroundRunnables::new());
         let mut tiny_wake = |ended_at: Instant| {
             journal.begin_turn();
             journal.fold_small_poll(task_timing(ended_at - Duration::from_micros(50), ended_at));
@@ -3433,7 +3472,7 @@ mod tests {
             ),
         ) {
             let origin = Instant::now();
-            let counter = ForegroundRunnableCounter::new();
+            let counter = ForegroundRunnables::new();
             let (mut writer, mut collector) = test_journal(counter.clone());
             let mut model = ModelWriter::default();
             let mut at_micros = 100u64;
@@ -3529,7 +3568,7 @@ mod tests {
     }
 
     fn test_journal(
-        foreground_runnables: ForegroundRunnableCounter,
+        foreground_runnables: ForegroundRunnables,
     ) -> (ForegroundJournalWriter, ForegroundJournalCollector) {
         let (journal, publisher) =
             ForegroundJournal::new(256, 8, crate::profiler::journal::test_executor().0);
@@ -3603,7 +3642,7 @@ mod tests {
     fn task_timing(start: Instant, end: Instant) -> TaskTiming {
         TaskTiming {
             location: std::panic::Location::caller(),
-            spawned: SpawnTime(start),
+            spawned: SpawnTime::new(start),
             start,
             end: YieldTime(end),
         }

@@ -20,6 +20,7 @@ cfg_select! {
         mod bounds;
         mod runner;
         mod state;
+        mod timer;
         mod transition;
         mod window;
         #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]

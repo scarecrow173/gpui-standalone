@@ -25,7 +25,6 @@ pub enum AppAccessError {
     /// The application is waiting for its shutdown futures.
     Quitting,
     /// Another read or update holds an incompatible borrow.
-    #[non_exhaustive]
     Borrowed {
         /// Location and kind of the attempted borrow.
         attempted: BorrowOrigin,

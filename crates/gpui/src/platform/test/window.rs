@@ -4,13 +4,13 @@ use crate::{
     PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
     TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, platform::test::TestPlatform,
+    WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    platform::{test::TestPlatform, with_callback},
 };
 use gpui_util::ResultExt as _;
-use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
 };
@@ -34,7 +34,8 @@ pub(super) struct TestWindowState {
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
-    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    hit_test_window_control_callback:
+        Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
@@ -83,25 +84,30 @@ pub(super) struct TestWindowState {
     start_external_drag_result: bool,
 }
 
-/// A simulated window. Only the original platform window owns the registration;
-/// inspection handles share the state without extending the registration's lifetime.
-pub struct TestWindow(
-    pub(super) Rc<Mutex<TestWindowState>>,
-    Option<(Weak<TestPlatform>, crate::WindowId)>,
-);
+/// A simulated window. Clones and windows from [`TestPlatform::window`] inspect
+/// the same state, but don't keep the window open.
+pub struct TestWindow {
+    pub(super) state: Rc<RefCell<TestWindowState>>,
+    /// Only the window that GPUI owns has a registration.
+    _registration: Option<WindowRegistration>,
+}
 
 impl Clone for TestWindow {
     fn clone(&self) -> Self {
-        Self::from_state(self.0.clone())
+        Self::from_state(self.state.clone())
     }
 }
 
-impl Drop for TestWindow {
+/// Lists a window on its platform until dropped.
+struct WindowRegistration {
+    platform: Weak<TestPlatform>,
+    id: crate::WindowId,
+}
+
+impl Drop for WindowRegistration {
     fn drop(&mut self) {
-        if let Some((platform, id)) = self.1.take()
-            && let Some(platform) = platform.upgrade()
-        {
-            platform.remove_window(id);
+        if let Some(platform) = self.platform.upgrade() {
+            platform.remove_window(self.id);
         }
     }
 }
@@ -125,13 +131,24 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
-    pub(super) fn from_state(state: Rc<Mutex<TestWindowState>>) -> Self {
-        Self(state, None)
+    pub(super) fn from_state(state: Rc<RefCell<TestWindowState>>) -> Self {
+        Self {
+            state,
+            _registration: None,
+        }
+    }
+
+    fn with_callback<F: ?Sized, R>(
+        &self,
+        slot: fn(&mut TestWindowState) -> &mut Option<Box<F>>,
+        call: impl FnOnce(&mut F) -> R,
+    ) -> Option<R> {
+        with_callback(&self.state, slot, call)
     }
 
     #[cfg(feature = "bench-support")]
     pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
-        match self.0.lock().renderer.as_mut() {
+        match self.state.borrow_mut().renderer.as_mut() {
             Some(renderer) => renderer.take_gpu_stats(),
             None => Err(crate::GpuStatsUnsupported.into()),
         }
@@ -142,13 +159,17 @@ impl TestWindow {
         params: WindowParams,
         platform: Weak<TestPlatform>,
         display: Rc<dyn PlatformDisplay>,
+        appearance: WindowAppearance,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
         let sprite_atlas: Rc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
             None => Rc::new(HeadlessAtlas::default()),
         };
-        let registration = (platform.clone(), handle.window_id());
+        let registration = WindowRegistration {
+            platform: platform.clone(),
+            id: handle.window_id(),
+        };
         let (is_maximized, is_fullscreen) = match params.window_bounds {
             WindowBounds::Windowed(_) => (false, false),
             WindowBounds::Maximized(_) => (true, false),
@@ -216,69 +237,95 @@ impl TestWindow {
             window_menu_position: None,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
-            appearance: WindowAppearance::Light,
+            appearance,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
         };
-        Self(Rc::new(Mutex::new(state)), Some(registration))
+        Self {
+            state: Rc::new(RefCell::new(state)),
+            _registration: Some(registration),
+        }
     }
 
     /// Deliver a platform tick even without a pending request. Use default
     /// options to exercise normal frame pacing. Call between updates.
     pub fn simulate_frame_request(&self, options: RequestFrameOptions) -> bool {
-        let mut state = self.0.lock();
-        let Some(mut callback) = state.request_frame_callback.take() else {
-            return false;
-        };
-        state.frame_scheduled.set(false);
-        drop(state);
-        callback(options);
-        self.0.lock().request_frame_callback = Some(callback);
-        true
+        let frame_scheduled = self.state.borrow().frame_scheduled.clone();
+        self.with_callback(
+            |state| &mut state.request_frame_callback,
+            |callback| {
+                frame_scheduled.set(false);
+                callback(options)
+            },
+        )
+        .is_some()
     }
 
     /// Returns whether a display tick is pending, even if no redraw is needed.
     pub fn frame_scheduled(&self) -> bool {
-        self.0.lock().frame_scheduled.get()
+        self.state.borrow().frame_scheduled.get()
     }
 
     /// Resizes the window in logical pixels and notifies the application.
     pub fn simulate_resize(&self, size: Size<Pixels>) {
-        let scale_factor = self.scale_factor();
-        let mut lock = self.0.lock();
-        // Always update bounds, even if no callback is registered
-        lock.bounds.size = size;
-        let Some(mut callback) = lock.resize_callback.take() else {
-            return;
+        let scale_factor = {
+            let mut state = self.state.borrow_mut();
+            state.bounds.size = size;
+            state.scale_factor
         };
-        drop(lock);
-        callback(size, scale_factor);
-        self.0.lock().resize_callback = Some(callback);
+        self.with_callback(
+            |state| &mut state.resize_callback,
+            |callback| callback(size, scale_factor),
+        );
     }
 
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
-        let mut lock = self.0.lock();
-        lock.is_active = active;
-        let Some(mut callback) = lock.active_status_change_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback(active);
-        self.0.lock().active_status_change_callback = Some(callback);
+        self.state.borrow_mut().is_active = active;
+        self.with_callback(
+            |state| &mut state.active_status_change_callback,
+            |callback| callback(active),
+        );
+    }
+
+    /// Applies the platform's appearance and notifies the application if it changed.
+    pub(super) fn set_appearance(&self, appearance: WindowAppearance) {
+        let previous = std::mem::replace(&mut self.state.borrow_mut().appearance, appearance);
+        if previous != appearance {
+            self.with_callback(
+                |state| &mut state.appearance_change_callback,
+                |callback| callback(),
+            );
+        }
     }
 
     /// Sets the [`DrawOutcome`] returned by the next [`PlatformWindow::draw`] call.
     #[cfg(all(test, feature = "profiler"))]
     pub(crate) fn set_next_draw_outcome(&self, outcome: DrawOutcome) {
-        self.0.lock().next_draw_outcome = Some(outcome);
+        self.state.borrow_mut().next_draw_outcome = Some(outcome);
     }
 
-    /// Applies an application's request to change the window's geometry and
-    /// notifies it from the foreground executor, as the native backends do.
+    /// Runs an application's request from the foreground executor, as the native
+    /// backends do, so that it takes effect after the current update.
+    fn request(&self, apply: impl FnOnce(Self) + 'static) {
+        let Some(platform) = self.state.borrow().platform.upgrade() else {
+            return;
+        };
+        let state = Rc::downgrade(&self.state);
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                if let Some(state) = state.upgrade() {
+                    apply(Self::from_state(state));
+                }
+            })
+            .detach();
+    }
+
+    /// Changes the window's geometry and notifies the application.
     fn change_bounds(&self, bounds: Bounds<Pixels>, display: Option<Rc<dyn PlatformDisplay>>) {
-        let (platform, size_changed, origin_changed, display_changed) = {
-            let mut lock = self.0.lock();
+        let (size_changed, origin_changed, display_changed) = {
+            let mut lock = self.state.borrow_mut();
             let display_changed = display.is_some_and(|display| {
                 let changed = lock.display.id() != display.id();
                 lock.display = display;
@@ -286,112 +333,67 @@ impl TestWindow {
             });
             let prev = std::mem::replace(&mut lock.bounds, bounds);
             (
-                lock.platform.upgrade(),
                 prev.size != bounds.size,
                 prev.origin != bounds.origin,
                 display_changed,
             )
         };
-        if !(size_changed || origin_changed || display_changed) {
-            return;
+        if display_changed {
+            self.with_callback(
+                |state| &mut state.display_changed_callback,
+                |callback| callback(),
+            );
         }
-        let Some(platform) = platform else {
-            return;
-        };
-        let state = Rc::downgrade(&self.0);
-        platform
-            .foreground_executor()
-            .spawn(async move {
-                let Some(state) = state.upgrade() else {
-                    return;
-                };
-                if display_changed {
-                    let callback = state.lock().display_changed_callback.take();
-                    if let Some(mut callback) = callback {
-                        callback();
-                        state
-                            .lock()
-                            .display_changed_callback
-                            .get_or_insert(callback);
-                    }
-                }
-                if size_changed {
-                    let (size, scale, callback) = {
-                        let mut lock = state.lock();
-                        (
-                            lock.bounds.size,
-                            lock.scale_factor,
-                            lock.resize_callback.take(),
-                        )
-                    };
-                    if let Some(mut callback) = callback {
-                        callback(size, scale);
-                        state.lock().resize_callback.get_or_insert(callback);
-                    }
-                } else if origin_changed {
-                    let callback = state.lock().moved_callback.take();
-                    if let Some(mut callback) = callback {
-                        callback();
-                        state.lock().moved_callback.get_or_insert(callback);
-                    }
-                }
-            })
-            .detach();
+        if size_changed {
+            self.simulate_resize(bounds.size);
+        } else if origin_changed {
+            self.with_callback(|state| &mut state.moved_callback, |callback| callback());
+        }
     }
 
     fn report_size_later(&self) {
-        let Some(platform) = self.0.lock().platform.upgrade() else {
-            return;
-        };
-        let window = self.clone();
-        platform
-            .foreground_executor()
-            .spawn(async move {
-                let size = window.bounds().size;
-                window.simulate_resize(size);
-            })
-            .detach();
+        self.request(|window| window.simulate_resize(window.bounds().size));
     }
 }
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
-        self.0.lock().a11y_callbacks = Some(callbacks);
+        self.state.borrow_mut().a11y_callbacks = Some(callbacks);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        let state = self.0.lock();
+        let state = self.state.borrow();
         state
             .visual_viewport
             .unwrap_or_else(|| Bounds::new(Point::default(), state.bounds.size))
     }
 
     fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().visual_viewport_callback = Some(callback);
+        self.state.borrow_mut().visual_viewport_callback = Some(callback);
     }
 
     fn insets(&self) -> WindowInsets {
-        self.0.lock().insets.clone()
+        self.state.borrow().insets.clone()
     }
 
     fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
-        self.0.lock().insets_callback = Some(callback);
+        self.state.borrow_mut().insets_callback = Some(callback);
     }
 
     fn show_soft_keyboard(&self) {
-        self.0.lock().virtual_keyboard_requests += 1;
+        self.state.borrow_mut().virtual_keyboard_requests += 1;
     }
 
     fn hide_soft_keyboard(&self) {
-        self.0.lock().virtual_keyboard_dismissals += 1;
+        self.state.borrow_mut().virtual_keyboard_dismissals += 1;
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        self.0.lock().bounds
+        self.state.borrow().bounds
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        let state = self.0.lock();
+        let state = self.state.borrow();
         if state.is_fullscreen {
             WindowBounds::Fullscreen(state.bounds)
         } else if state.is_maximized {
@@ -402,7 +404,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        let state = self.0.lock();
+        let state = self.state.borrow();
         state.is_maximized && !state.is_fullscreen
     }
 
@@ -411,67 +413,77 @@ impl PlatformWindow for TestWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let origin = self.bounds().origin;
-        self.change_bounds(Bounds { origin, size }, None);
+        self.request(move |window| {
+            let origin = window.bounds().origin;
+            window.change_bounds(Bounds { origin, size }, None);
+        });
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
-        if self.is_fullscreen() || self.is_maximized() {
-            return;
-        }
-        let display = match display_id {
-            Some(display_id) => {
-                let platform = self.0.lock().platform.upgrade();
-                let Some(display) =
-                    platform.and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
-                else {
-                    return;
-                };
-                Some(display)
+        self.request(move |window| {
+            if window.is_fullscreen() || window.is_maximized() {
+                return;
             }
-            None => None,
-        };
-        self.change_bounds(bounds, display);
+            let display = match display_id {
+                Some(display_id) => {
+                    let platform = window.state.borrow().platform.upgrade();
+                    let Some(display) = platform
+                        .and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
+                    else {
+                        return;
+                    };
+                    Some(display)
+                }
+                None => None,
+            };
+            window.change_bounds(bounds, display);
+        });
     }
 
     fn scale_factor(&self) -> f32 {
-        self.0.lock().scale_factor
+        self.state.borrow().scale_factor
     }
 
     fn appearance(&self) -> WindowAppearance {
-        self.0.lock().appearance
+        self.state.borrow().appearance
     }
 
     fn display(&self) -> Option<std::rc::Rc<dyn crate::PlatformDisplay>> {
-        Some(self.0.lock().display.clone())
+        Some(self.state.borrow().display.clone())
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        self.0.lock().mouse_position
+        self.state.borrow().mouse_position
     }
 
     fn modifiers(&self) -> Modifiers {
-        self.0.lock().modifiers
+        self.state.borrow().modifiers
     }
 
     fn capslock(&self) -> Capslock {
-        self.0.lock().capslock
+        self.state.borrow().capslock
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.lock().input_handler = Some(input_handler);
+        self.state.borrow_mut().input_handler = Some(input_handler);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.lock().input_handler.take()
+        self.state.borrow_mut().input_handler.take()
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
-        self.0.lock().text_input_configurations.push(configuration);
+        self.state
+            .borrow_mut()
+            .text_input_configurations
+            .push(configuration);
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
-        self.0.lock().text_input_state_changes.push(change);
+        self.state
+            .borrow_mut()
+            .text_input_state_changes
+            .push(change);
     }
 
     fn prompt(
@@ -482,8 +494,8 @@ impl PlatformWindow for TestWindow {
         answers: &[PromptButton],
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
         Some(
-            self.0
-                .lock()
+            self.state
+                .borrow_mut()
                 .platform
                 .upgrade()
                 .expect("platform dropped")
@@ -492,7 +504,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn activate(&self) {
-        let state = self.0.lock();
+        let state = self.state.borrow();
         if let Some(platform) = state.platform.upgrade()
             && platform.window(state.handle).is_some()
         {
@@ -501,15 +513,15 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.0.lock().is_active
+        self.state.borrow().is_active
     }
 
     fn visibility(&self) -> WindowVisibility {
-        self.0.lock().visibility
+        self.state.borrow().visibility
     }
 
     fn is_hovered(&self) -> bool {
-        self.0.lock().hovered
+        self.state.borrow().hovered
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -521,11 +533,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn get_title(&self) -> String {
-        self.0.lock().title.clone().unwrap_or_default()
+        self.state.borrow().title.clone().unwrap_or_default()
     }
 
     fn set_title(&mut self, title: &str) {
-        self.0.lock().title = Some(title.to_owned());
+        self.state.borrow_mut().title = Some(title.to_owned());
     }
 
     fn set_app_id(&mut self, _app_id: &str) {}
@@ -534,12 +546,12 @@ impl PlatformWindow for TestWindow {
 
     #[cfg(target_os = "macos")]
     fn set_edited(&mut self, edited: bool) {
-        self.0.lock().edited = edited;
+        self.state.borrow_mut().edited = edited;
     }
 
     #[cfg(target_os = "macos")]
     fn set_document_path(&self, path: Option<&std::path::Path>) {
-        self.0.lock().document_path = path.map(|p| p.to_path_buf());
+        self.state.borrow_mut().document_path = path.map(|p| p.to_path_buf());
     }
 
     #[cfg(target_os = "macos")]
@@ -599,20 +611,20 @@ impl PlatformWindow for TestWindow {
         path: &std::path::Path,
         dismiss_keystrokes: Vec<crate::KeybindingKeystroke>,
     ) {
-        self.0.lock().previewed_file = Some((path.to_path_buf(), dismiss_keystrokes));
+        self.state.borrow_mut().previewed_file = Some((path.to_path_buf(), dismiss_keystrokes));
     }
 
     #[cfg(target_os = "macos")]
     fn show_character_palette(&self) {}
 
     fn minimize(&self) {
-        self.0.lock().minimize_count += 1;
+        self.state.borrow_mut().minimize_count += 1;
     }
 
     /// Like [`Self::toggle_fullscreen`], keeps the bounds and reports a resize later.
     fn zoom(&self) {
         {
-            let mut state = self.0.lock();
+            let mut state = self.state.borrow_mut();
             if state.is_fullscreen {
                 return;
             }
@@ -623,18 +635,18 @@ impl PlatformWindow for TestWindow {
 
     fn toggle_fullscreen(&self) {
         {
-            let mut state = self.0.lock();
+            let mut state = self.state.borrow_mut();
             state.is_fullscreen = !state.is_fullscreen;
         }
         self.report_size_later();
     }
 
     fn is_fullscreen(&self) -> bool {
-        self.0.lock().is_fullscreen
+        self.state.borrow().is_fullscreen
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let state = self.0.lock();
+        let state = self.state.borrow();
         let frame_wake_count = state.frame_wake_count.clone();
         let frame_scheduled = state.frame_scheduled.clone();
         Some(Rc::new(move || {
@@ -644,15 +656,15 @@ impl PlatformWindow for TestWindow {
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.lock().request_frame_callback = Some(callback);
+        self.state.borrow_mut().request_frame_callback = Some(callback);
     }
 
     fn schedule_frame(&self) {
-        self.0.lock().frame_scheduled.set(true);
+        self.state.borrow().frame_scheduled.set(true);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
-        self.0.lock().input_callback = Some(callback)
+        self.state.borrow_mut().input_callback = Some(callback)
     }
 
     #[cfg(test)]
@@ -661,39 +673,42 @@ impl PlatformWindow for TestWindow {
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.lock().active_status_change_callback = Some(callback)
+        self.state.borrow_mut().active_status_change_callback = Some(callback)
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.0.lock().visibility_callback = Some(callback);
+        self.state.borrow_mut().visibility_callback = Some(callback);
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.lock().hover_status_change_callback = Some(callback)
+        self.state.borrow_mut().hover_status_change_callback = Some(callback)
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.0.lock().resize_callback = Some(callback)
+        self.state.borrow_mut().resize_callback = Some(callback)
     }
 
     fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().moved_callback = Some(callback)
+        self.state.borrow_mut().moved_callback = Some(callback)
     }
 
     fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().display_changed_callback = Some(callback)
+        self.state.borrow_mut().display_changed_callback = Some(callback)
     }
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.0.lock().should_close_handler = Some(callback);
+        self.state.borrow_mut().should_close_handler = Some(callback);
     }
 
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.0.lock().close_callback = Some(callback);
+        self.state.borrow_mut().close_callback = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.0.lock().hit_test_window_control_callback = Some(callback);
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
+        self.state.borrow_mut().hit_test_window_control_callback = Some(callback);
     }
 
     /// Counts the view as attached without ever reading `_view`, so tests may
@@ -711,37 +726,37 @@ impl PlatformWindow for TestWindow {
             }
         }
 
-        let attached_native_views = self.0.lock().attached_native_views.clone();
+        let attached_native_views = self.state.borrow().attached_native_views.clone();
         attached_native_views.set(attached_native_views.get() + 1);
         Some(Box::new(Attachment(attached_native_views)))
     }
 
     fn set_focused_native_view(&self, id: Option<NativeViewId>) {
-        self.0.lock().focused_native_view = id;
+        self.state.borrow_mut().focused_native_view = id;
     }
 
     fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
-        self.0.lock().key_down_before_native_view_callback = Some(callback);
+        self.state.borrow_mut().key_down_before_native_view_callback = Some(callback);
     }
 
     fn on_hit_test_native_view(
         &self,
         callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
     ) {
-        self.0.lock().hit_test_native_view_callback = Some(callback);
+        self.state.borrow_mut().hit_test_native_view_callback = Some(callback);
     }
 
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
-        self.0.lock().native_view_focused_callback = Some(callback);
+        self.state.borrow_mut().native_view_focused_callback = Some(callback);
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().appearance_change_callback = Some(callback);
+        self.state.borrow_mut().appearance_change_callback = Some(callback);
     }
 
     fn draw(&self, scene: &Scene) -> DrawOutcome {
         let scale_factor = self.scale_factor();
-        let mut state = self.0.lock();
+        let mut state = self.state.borrow_mut();
         state.draw_count += 1;
         if let Some(outcome) = state.next_draw_outcome.take()
             && outcome != DrawOutcome::Presented
@@ -758,13 +773,13 @@ impl PlatformWindow for TestWindow {
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
-        self.0.lock().sprite_atlas.clone()
+        self.state.borrow().sprite_atlas.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<crate::BgraImage> {
         let scale_factor = self.scale_factor();
-        let mut state = self.0.lock();
+        let mut state = self.state.borrow_mut();
         let size = state.bounds.size;
         if let Some(renderer) = &mut state.renderer {
             let device_size: Size<DevicePixels> = size.to_device_pixels(scale_factor);
@@ -780,11 +795,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
-        self.0.lock().window_menu_position = Some(position);
+        self.state.borrow_mut().window_menu_position = Some(position);
     }
 
     fn start_window_move(&self) {
-        self.0.lock().window_move_count += 1;
+        self.state.borrow_mut().window_move_count += 1;
     }
 
     fn can_start_external_drag(&self) -> bool {
@@ -792,7 +807,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.state.borrow_mut();
         match payload {
             crate::ExternalDragPayload::Files(paths) => {
                 state.external_drag_files.extend_from_slice(paths.entries());
@@ -808,7 +823,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn window_decorations(&self) -> Decorations {
-        self.0.lock().decorations
+        self.state.borrow().decorations
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -826,5 +841,54 @@ impl PlatformWindow for TestWindow {
         fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
 
         fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Empty, TestAppContext};
+
+    #[gpui::test]
+    fn callback_registered_while_it_runs_replaces_it(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        let window = cx.platform_window();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+
+        window.on_insets_changed(Box::new({
+            let window = window.clone();
+            let calls = calls.clone();
+            move |_| {
+                calls.borrow_mut().push("first");
+                let calls = calls.clone();
+                window.on_insets_changed(Box::new(move |_| calls.borrow_mut().push("second")));
+            }
+        }));
+        window.simulate_insets_change(WindowInsets::default());
+        window.simulate_insets_change(WindowInsets::default());
+
+        assert_eq!(*calls.borrow(), ["first", "second"]);
+    }
+
+    #[gpui::test]
+    fn only_the_opened_window_keeps_itself_listed(cx: &mut TestAppContext) {
+        let (_, mut cx) = cx.add_window_view(|_, _| Empty);
+        let platform = cx
+            .platform_window()
+            .state
+            .borrow()
+            .platform
+            .upgrade()
+            .unwrap();
+        let window_count = platform.windows().len();
+        let clone = cx.platform_window();
+
+        drop(clone.clone());
+        assert_eq!(platform.windows().len(), window_count);
+
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(platform.windows().len(), window_count - 1);
+        drop(clone);
     }
 }

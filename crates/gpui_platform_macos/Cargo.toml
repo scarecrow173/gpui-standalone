@@ -61,7 +61,6 @@ objc2-uniform-type-identifiers.workspace = true
 objc2-user-notifications.workspace = true
 parking_lot.workspace = true
 raw-window-handle.workspace = true
-gpui_scheduler.workspace = true
 semver.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true

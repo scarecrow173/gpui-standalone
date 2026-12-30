@@ -83,6 +83,12 @@ impl AsRef<gpui_scheduler::BackgroundExecutor> for BackgroundExecutor {
     }
 }
 
+impl From<gpui_scheduler::BackgroundExecutor> for BackgroundExecutor {
+    fn from(inner: gpui_scheduler::BackgroundExecutor) -> Self {
+        Self { inner }
+    }
+}
+
 impl From<BackgroundExecutor> for gpui_scheduler::BackgroundExecutor {
     fn from(executor: BackgroundExecutor) -> Self {
         executor.inner
@@ -102,7 +108,11 @@ impl BackgroundExecutor {
         note = "use ForegroundExecutor::background_executor() instead"
     )]
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
-        ForegroundExecutor::new(dispatcher).background_executor()
+        Self {
+            inner: gpui_scheduler::BackgroundExecutor::new(Arc::new(PlatformScheduler::new(
+                dispatcher,
+            ))),
+        }
     }
 
     /// Configures work on a dedicated thread, or a simulated session in tests.
@@ -132,7 +142,7 @@ impl BackgroundExecutor {
     /// For a single task or a named thread, use [`Self::dedicated`] instead.
     #[track_caller]
     pub fn dedicated_executor(&self) -> DedicatedExecutor {
-        DedicatedExecutor::new(&self.inner)
+        self.inner.dedicated().executor()
     }
 
     /// Clones the background executor for use with libraries that depend on `gpui_scheduler`.
@@ -259,9 +269,7 @@ impl ForegroundExecutor {
 
     /// Returns a background executor that shares this executor's scheduler.
     pub fn background_executor(&self) -> BackgroundExecutor {
-        BackgroundExecutor {
-            inner: gpui_scheduler::BackgroundExecutor::new(self.scheduler().clone()),
-        }
+        self.inner.background().into()
     }
 
     /// Creates a thread-safe handle that submits `Send` futures to this foreground executor.
@@ -269,13 +277,6 @@ impl ForegroundExecutor {
         SendForegroundExecutor {
             inner: self.inner.to_send(),
         }
-    }
-
-    /// Creates a new ForegroundExecutor from the given PlatformDispatcher.
-    pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
-        let scheduler = Arc::new(PlatformScheduler::new(dispatcher));
-        let session_id = scheduler.next_session_id();
-        SchedulerLocalExecutor::for_session(scheduler, session_id).into()
     }
 
     /// Enqueues the given Task to run on the main thread.
@@ -420,30 +421,30 @@ mod test {
     #[test]
     fn timer_completes_at_expiration_without_a_background_task() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let executor = ForegroundExecutor::from(scheduler.foreground()).background_executor();
+        let driver = runtime.driver();
+        let executor = ForegroundExecutor::from(driver.foreground()).background_executor();
         assert_eq!(executor.timer(Duration::ZERO).now_or_never(), Some(()));
-        assert!(!scheduler.has_pending_tasks());
+        assert!(!driver.has_pending_tasks());
 
         let mut timer = executor.timer(Duration::from_secs(1));
-        assert_eq!(scheduler.pending_task_counts(), (0, 0));
+        assert_eq!(driver.pending_task_counts(), (0, 0));
         assert!((&mut timer).now_or_never().is_none());
-        assert!(scheduler.advance_clock_to_next_timer());
-        assert!(scheduler.tick());
+        assert!(driver.advance_clock_to_next_timer());
+        assert!(driver.tick());
         assert_eq!(timer.now_or_never(), Some(()));
-        assert!(!scheduler.has_pending_tasks());
+        assert!(!driver.has_pending_tasks());
     }
 
     #[test]
     fn executor_reads_monotonic_and_utc_time_from_the_test_clock() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let clock = scheduler.clock();
-        let executor = ForegroundExecutor::from(scheduler.foreground()).background_executor();
+        let driver = runtime.driver();
+        let clock = driver.clock();
+        let executor = ForegroundExecutor::from(driver.foreground()).background_executor();
         let start = executor.now();
         clock.set_utc_now(SystemTime::UNIX_EPOCH);
         let elapsed = Duration::from_secs(10);
-        scheduler.advance_clock(elapsed);
+        driver.advance_clock(elapsed);
         assert_eq!(executor.now(), start + elapsed);
         assert_eq!(executor.utc_now(), SystemTime::UNIX_EPOCH + elapsed);
     }
@@ -451,12 +452,12 @@ mod test {
     #[test]
     fn scheduler_conversions_preserve_the_executor_and_session() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let local = scheduler.foreground();
+        let driver = runtime.driver();
+        let local = driver.foreground();
         let session = local.session_id();
         let foreground = ForegroundExecutor::from(local);
         let background = foreground.background_executor();
-        let scheduler: Arc<dyn Scheduler> = scheduler.clone();
+        let scheduler: Arc<dyn Scheduler> = driver.scheduler().clone();
 
         assert!(std::ptr::eq(foreground.as_ref(), &foreground.inner));
         assert!(std::ptr::eq(background.as_ref(), &background.inner));
@@ -478,18 +479,18 @@ mod test {
     #[test]
     fn test_sessions_share_cpu_overrides_and_simulate_background_execution() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let first = ForegroundExecutor::from(scheduler.foreground()).background_executor();
-        let second = ForegroundExecutor::from(scheduler.foreground()).background_executor();
+        let driver = runtime.driver();
+        let first = ForegroundExecutor::from(driver.foreground()).background_executor();
+        let second = ForegroundExecutor::from(driver.foreground()).background_executor();
         assert_eq!(first.num_cpus(), 4);
         first.set_num_cpus(8);
         assert_eq!(second.num_cpus(), 8);
-        scheduler.set_num_cpus(0);
+        driver.set_num_cpus(0);
         assert_eq!(first.num_cpus(), 4);
 
         assert!(first.is_main_thread());
         let task = first.spawn(async move { second.is_main_thread() });
-        scheduler.run();
+        driver.run();
         assert_eq!(task.now_or_never(), Some(false));
         assert!(first.is_main_thread());
     }
@@ -498,9 +499,9 @@ mod test {
     #[test]
     fn idle_polls_respect_blocked_sessions() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let first = ForegroundExecutor::from(scheduler.foreground());
-        let second = ForegroundExecutor::from(scheduler.foreground());
+        let driver = runtime.driver();
+        let first = ForegroundExecutor::from(driver.foreground());
+        let second = ForegroundExecutor::from(driver.foreground());
         let pending = first.spawn_when_idle(None, async {});
         let other = second.spawn_when_idle(Some(Duration::from_secs(1)), async {});
         first.block_on(other);
@@ -512,13 +513,13 @@ mod test {
     #[test]
     fn app_executors_use_the_supplied_scheduler_and_session() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let local = scheduler.foreground();
+        let driver = runtime.driver();
+        let local = driver.foreground();
         let session = local.session_id();
         let app = create_test_app(local.into());
         let background = app.background_executor();
         let foreground = app.foreground_executor();
-        let scheduler: Arc<dyn Scheduler> = scheduler.clone();
+        let scheduler: Arc<dyn Scheduler> = driver.scheduler().clone();
         assert!(Arc::ptr_eq(background.inner.scheduler(), &scheduler));
         assert!(Arc::ptr_eq(foreground.scheduler(), &scheduler));
         assert_eq!(foreground.inner.session_id(), session);
@@ -527,15 +528,15 @@ mod test {
             assert!(local.is_test());
             local.session_id()
         });
-        runtime.scheduler().run();
+        driver.run();
         assert_ne!(task.now_or_never().unwrap(), foreground.inner.session_id());
     }
 
     #[test]
     fn send_foreground_executor_submits_from_worker() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let foreground_executor = ForegroundExecutor::from(scheduler.foreground());
+        let driver = runtime.driver();
+        let foreground_executor = ForegroundExecutor::from(driver.foreground());
         let main_thread = std::thread::current().id();
         let foreground_executor = foreground_executor.to_send();
         let task = std::thread::spawn(move || {
@@ -547,15 +548,15 @@ mod test {
         .join()
         .expect("worker must submit the foreground task");
 
-        scheduler.run();
+        driver.run();
         assert_eq!(task.now_or_never(), Some(42));
     }
 
     #[test]
     fn sanity_test_tasks_run() {
         let runtime = new_runtime(0);
-        let scheduler = runtime.scheduler();
-        let app = create_test_app(scheduler.foreground().into());
+        let driver = runtime.driver();
+        let app = create_test_app(driver.foreground().into());
         let foreground_executor = app.foreground_executor();
 
         let task_ran = Rc::new(RefCell::new(false));
@@ -569,7 +570,7 @@ mod test {
             })
             .detach();
 
-        scheduler.run();
+        driver.run();
 
         // Task should have run
         assert!(

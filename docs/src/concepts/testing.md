@@ -42,10 +42,12 @@ last context on a standalone scheduler cancels all pending tasks without
 running them.
 
 Cloning a context keeps its app and foreground session. Use `cx.new_app()`
-for a separate app on the same scheduler. Pass `cx.scheduler().clone()` to a
-test dependency that needs to share the virtual clock and task queue.
+for a separate app on the same test driver, or pass `cx.driver().clone()` to
+`TestAppContext::builder().with_driver(...)` when joining an existing driver
+without sharing runtime ownership. Pass `cx.scheduler().clone()` to a `Send`
+test dependency that only needs the virtual clock and background task queue.
 `TestAppContext::builder().with_seed(42).build()` creates an independent
-scheduler with a fixed seed.
+driver and scheduler with a fixed seed.
 
 Use `VisualTestContext` to test window behavior or rendered elements.
 `cx.add_empty_window()` returns an owned visual context. `cx.add_window_view()`
@@ -86,6 +88,12 @@ in the element tree without relying on a key binding or pointer coordinates.
   example, `simulate_input("enter")` types five letters instead of pressing
   the Enter key.
 
+To test how your app reacts to the system, use `cx.platform()`. For example,
+`cx.platform().simulate_system_appearance_change(WindowAppearance::Dark)`
+switches every window to dark mode.
+`visual.platform_window().simulate_insets_change(insets)` covers part of one
+window, as a phone's keyboard does.
+
 These helpers simulate input inside GPUI. They don't exercise native input or
 screen-reader integration.
 
@@ -123,8 +131,9 @@ is `150`.
 
 If a test fails with `Parking forbidden`, check for futures waiting on work the
 scheduler can't drive, such as real network I/O. Prefer replacing external
-systems with test doubles. Rerun with `PENDING_TRACES=1` to see each pending
-task's creation site.
+systems with test doubles. The panic lists each pending task with its state and
+the location that spawned it. Rerun with `PENDING_TRACES=1` to also see where
+each one is waiting.
 
 Import `gpui::prelude::*` or `gpui::TestBackgroundExecutorExt as _` for
 executor controls. For a test that waits on work GPUI doesn't control, call

@@ -1,7 +1,7 @@
 use crate::{
     Action, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
     AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, Element, Empty, EventEmitter,
-    ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
+    ForegroundExecutor, ForegroundSession, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, Observation, Pixels, Platform, PlatformHeadlessRenderer,
     PlatformTextSystem, Point, Render, Result, Size, Task, TextSystem, Window, WindowBounds,
     WindowContext, WindowHandle, WindowOptions, WindowVisibility,
@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail};
 use futures::StreamExt;
-use gpui_scheduler::{TestRuntime, TestScheduler};
+use gpui_scheduler::{TestDriver, TestRuntime, TestScheduler};
 
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -35,7 +35,7 @@ pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 enum TestSchedule {
     Standalone(Option<u64>),
     Shared {
-        scheduler: Arc<TestScheduler>,
+        driver: TestDriver,
         runtime: Option<Rc<TestRuntime>>,
         fn_name: Option<&'static str>,
     },
@@ -68,9 +68,9 @@ impl TestAppBuilder {
     /// Joins an existing scheduler in a fresh session, replacing any seed.
     /// Keep the [`TestRuntime`] or context that owns the scheduler alive: the new
     /// app doesn't. To share ownership, use [`TestAppContext::new_app_builder`].
-    pub fn with_scheduler(mut self, scheduler: Arc<TestScheduler>) -> Self {
+    pub fn with_driver(mut self, driver: TestDriver) -> Self {
         self.schedule = TestSchedule::Shared {
-            scheduler,
+            driver,
             runtime: None,
             fn_name: None,
         };
@@ -100,27 +100,29 @@ impl TestAppBuilder {
 
     /// Starts the configured application.
     pub fn build(self) -> TestAppContext {
-        let (scheduler, runtime, fn_name) = match self.schedule {
+        let (driver, runtime, fn_name) = match self.schedule {
             TestSchedule::Standalone(seed) => {
                 let runtime =
-                    crate::test::new_runtime(seed.unwrap_or_else(crate::test::default_seed));
-                (runtime.scheduler().clone(), Some(Rc::new(runtime)), None)
+                    crate::test::new_runtime(seed.unwrap_or_else(gpui_scheduler::default_seed));
+                (runtime.driver().clone(), Some(Rc::new(runtime)), None)
             }
             TestSchedule::Shared {
-                scheduler,
+                driver,
                 runtime,
                 fn_name,
-            } => (scheduler, runtime, fn_name),
+            } => (driver, runtime, fn_name),
         };
+        let session = ForegroundSession::for_test(&driver);
         let test_platform = TestPlatform::with_resources(
-            scheduler.foreground().into(),
+            session.executor(),
+            Some(session),
             self.text_system,
             self.renderer_factory,
         );
         let app = start_test_app(test_platform.clone(), self.assets);
         TestAppContext {
             runtime,
-            scheduler,
+            driver,
             test_platform,
             fn_name,
             app,
@@ -136,13 +138,16 @@ impl TestAppBuilder {
 /// together with its clones and the peers that [`Self::new_app`] creates.
 /// Dropping the last of them cancels all pending tasks without running them, even
 /// if an [`ApplicationHandle`] or executor remains.
+///
+/// Dropping the last context and handle of an app also cancels the app's
+/// foreground tasks, while other apps on the scheduler keep running.
 #[derive(Clone)]
 pub struct TestAppContext {
     /// `None` if the test harness or another context owns the scheduler.
     /// Declared before `app`, so that tasks release their entity handles before
     /// the app checks for leaked ones.
     runtime: Option<Rc<TestRuntime>>,
-    scheduler: Arc<TestScheduler>,
+    driver: TestDriver,
     test_platform: Rc<TestPlatform>,
     fn_name: Option<&'static str>,
     app: ApplicationHandle,
@@ -164,10 +169,15 @@ impl TestAppContext {
         &self.app
     }
 
+    /// Returns the driver that runs tasks and owns local sessions on this thread.
+    /// Use `driver().foreground()` for a separate foreground session.
+    pub fn driver(&self) -> &TestDriver {
+        &self.driver
+    }
+
     /// Returns the scheduler shared by the app and its test dependencies.
-    /// Use `scheduler().foreground()` for a separate foreground session.
     pub fn scheduler(&self) -> &Arc<TestScheduler> {
-        &self.scheduler
+        self.driver.scheduler()
     }
 
     /// Configures a standalone app. The seed defaults to `SEED` or zero.
@@ -176,9 +186,9 @@ impl TestAppContext {
     }
 
     #[doc(hidden)]
-    pub fn for_test(scheduler: &Arc<TestScheduler>, name: &'static str) -> Self {
+    pub fn for_test(driver: &TestDriver, name: &'static str) -> Self {
         TestAppBuilder::new(TestSchedule::Shared {
-            scheduler: scheduler.clone(),
+            driver: driver.clone(),
             runtime: None,
             fn_name: Some(name),
         })
@@ -203,7 +213,7 @@ impl TestAppContext {
     /// Configures another app on this scheduler with default assets, text system and no renderer.
     pub fn new_app_builder(&self) -> TestAppBuilder {
         TestAppBuilder::new(TestSchedule::Shared {
-            scheduler: self.scheduler.clone(),
+            driver: self.driver.clone(),
             runtime: self.runtime.clone(),
             fn_name: self.fn_name,
         })
@@ -364,17 +374,17 @@ impl TestAppContext {
 
     /// Drain ready tasks without delivering display ticks or advancing time.
     pub fn run_until_parked(&self) {
-        self.scheduler.run();
+        self.driver.run();
     }
 
     /// Advance virtual time and run tasks as timers expire.
     pub fn advance_clock(&self, duration: Duration) {
-        self.scheduler.advance_clock(duration);
+        self.driver.advance_clock(duration);
     }
 
     /// Run one task, returning whether there was work to do.
     pub fn tick(&self) -> bool {
-        self.scheduler.tick()
+        self.driver.tick()
     }
 
     /// Deliver one display tick to each scheduled window in this app.
@@ -816,10 +826,29 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[crate::test]
+    fn parked_tasks_of_a_dropped_app_are_not_leaks(cx: &TestAppContext) {
+        let mut peer = cx.new_app();
+        let entity = peer.new(|_| ());
+        let weak = entity.downgrade();
+        // The task lives on only while something can still wake it.
+        let (_wake, woken) = futures::channel::oneshot::channel::<()>();
+        peer.foreground_executor()
+            .spawn(async move {
+                woken.await.ok();
+                drop(entity);
+            })
+            .detach();
+        peer.run_until_parked();
+        assert!(weak.upgrade().is_some());
+        // Dropping the app panics if an entity handle remains.
+        drop(peer);
+    }
+
     #[test]
     fn application_installs_callbacks_at_launch() {
         let runtime = crate::test::new_runtime(0);
-        let platform = crate::TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = crate::TestPlatform::new(runtime.driver().foreground().into());
         let application = crate::Application::new_inaccessible(platform.clone());
         let text_system = application.text_system();
         let reopened = Rc::new(Cell::new(0));
@@ -853,7 +882,7 @@ mod tests {
     #[test]
     fn application_receives_opened_urls() {
         let runtime = crate::test::new_runtime(0);
-        let platform = crate::TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = crate::TestPlatform::new(runtime.driver().foreground().into());
         let application = crate::Application::with_platform(platform.clone());
         let opened = Rc::new(RefCell::new(Vec::new()));
         application.on_open_urls({
@@ -908,7 +937,7 @@ mod tests {
     #[test]
     fn embedded_updates_flush_at_the_outermost_scope() {
         let runtime = crate::test::new_runtime(0);
-        let platform = crate::TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = crate::TestPlatform::new(runtime.driver().foreground().into());
         let mut handle = crate::Application::with_platform(platform).run_embedded(|_| {});
         let other = handle.clone();
         let flushed = Rc::new(Cell::new(false));
@@ -1129,7 +1158,7 @@ mod tests {
         );
         let peer = TestAppContext::builder()
             .with_seed(5)
-            .with_scheduler(cx.scheduler().clone())
+            .with_driver(cx.driver().clone())
             .build();
         let independent = cx.new_app_builder().with_seed(5).build();
         assert!(!std::sync::Arc::ptr_eq(
@@ -1446,6 +1475,7 @@ mod tests {
                 files: false,
                 directories: true,
                 multiple: true,
+                starting_directory: Some(PathBuf::from("/projects")),
                 prompt: None,
             })
         });
@@ -1456,6 +1486,7 @@ mod tests {
             let selected = selected.clone();
             move |options| {
                 assert!(options.multiple);
+                assert_eq!(options.starting_directory, Some(PathBuf::from("/projects")));
                 Some(selected)
             }
         });
@@ -1472,13 +1503,105 @@ mod tests {
                 files: true,
                 directories: false,
                 multiple: false,
+                starting_directory: None,
                 prompt: None,
             })
         });
 
-        cx.platform().simulate_path_prompt_response(|_options| None);
+        cx.platform().simulate_path_prompt_response(|options| {
+            assert!(options.starting_directory.is_none());
+            None
+        });
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+
+    #[gpui::test]
+    fn on_drop_guards_dropped_during_an_update_run_after_it(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| 0);
+        let async_app = cx.to_async();
+
+        entity.update(cx, |_, cx| {
+            drop(cx.on_drop(|count, _| *count += 1));
+            drop(async_app.on_drop(&cx.weak_entity(), |count, _| *count += 10));
+        });
+        assert_eq!(entity.read_with(cx, |count, _| *count), 0);
+        cx.run_until_parked();
+        assert_eq!(entity.read_with(cx, |count, _| *count), 11);
+
+        drop(async_app.on_drop(&entity.downgrade(), |count, _| *count += 100));
+        assert_eq!(entity.read_with(cx, |count, _| *count), 111);
+    }
+
+    #[gpui::test]
+    fn on_drop_guards_survive_a_panicking_update(cx: &mut TestAppContext) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let entity = cx.new(|_| 0);
+        let async_app = cx.to_async();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            async_app.update(|_| {
+                let _guard = async_app.on_drop(&entity.downgrade(), |count, _| *count += 1);
+                panic!("panic during an update");
+            })
+        }));
+        assert!(result.is_err());
+        cx.run_until_parked();
+        assert_eq!(entity.read_with(cx, |count, _| *count), 1);
+    }
+
+    #[gpui::test]
+    fn on_drop_guards_dropped_while_quitting_are_skipped(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| 0);
+        let dropped = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let async_app = cx.to_async();
+            let mut guard = Some(async_app.on_drop(&entity.downgrade(), |count, _| *count += 1));
+            let dropped = dropped.clone();
+            cx.on_app_quit(move |_| {
+                let guard = guard.take();
+                let dropped = dropped.clone();
+                async move {
+                    drop(guard);
+                    dropped.set(true);
+                }
+            })
+            .detach();
+        });
+        cx.quit();
+        cx.run_until_parked();
+        assert!(dropped.get());
+        assert_eq!(entity.read_with(cx, |count, _| *count), 0);
+    }
+
+    #[gpui::test]
+    fn on_drop_guards_deferred_past_the_app_release_are_skipped(cx: &mut TestAppContext) {
+        let platform = crate::TestPlatform::new(cx.foreground_executor().clone());
+        let app = crate::Application::with_platform(platform).run_embedded(|_| {});
+        app.update(|cx| {
+            let entity = cx.new(|_| ());
+            let guard = cx
+                .to_async()
+                .on_drop(&entity.downgrade(), |_, _| panic!("the app was released"));
+            drop(guard);
+        });
+        drop(app);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn closing_a_window_while_the_app_is_released_does_not_panic(cx: &mut TestAppContext) {
+        use crate::{Empty, WindowOptions};
+
+        let platform = crate::TestPlatform::new(cx.foreground_executor().clone());
+        let app = crate::Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let window = app
+            .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)))
+            .await
+            .unwrap();
+        platform.expect_window(window.into()).simulate_close();
+        drop(app);
+        cx.run_until_parked();
     }
 }
