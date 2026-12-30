@@ -49,9 +49,11 @@ impl TestWindowState {
 impl TestWindow {
     #[cfg(test)]
     pub(crate) fn simulate_capture_loss(&self) {
-        let mut callback = self.0.lock().capture_loss_callback.take().unwrap();
-        callback();
-        self.0.lock().capture_loss_callback = Some(callback);
+        self.with_callback(
+            |state| &mut state.capture_loss_callback,
+            |callback| callback(),
+        )
+        .expect("window has no capture loss callback");
     }
 
     pub(crate) fn title(&self) -> Option<String> {

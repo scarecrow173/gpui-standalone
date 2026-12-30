@@ -669,7 +669,7 @@ impl PlatformWindow for TestWindow {
 
     #[cfg(test)]
     fn on_mouse_capture_lost(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().capture_loss_callback = Some(callback);
+        self.state.borrow_mut().capture_loss_callback = Some(callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
