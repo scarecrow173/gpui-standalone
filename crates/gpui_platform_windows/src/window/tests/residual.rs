@@ -217,7 +217,7 @@ fn probe(
                 )
                 .await?;
             let a = cx.update_window(handle.into(), |_, w, cx| {
-                w.draw(cx).clear(cx);
+                w.draw(cx);
                 window_hwnd(w)
             })?;
             ensure!(a != b && owner().is_invalid());

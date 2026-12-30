@@ -220,13 +220,20 @@ pub fn canonical_float_bits(value: f32) -> u32 {
     }
 }
 
+/// Whether the environment variable `name` turns a flag on.
+///
+/// Any value does, except an empty one, `0` and `false`.
+pub fn env_flag(name: &str) -> bool {
+    env::var_os(name).is_some_and(|value| is_flag_enabled(&value))
+}
+
+fn is_flag_enabled(value: &OsStr) -> bool {
+    !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
+}
+
 pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
     static GPUI_MEASUREMENTS: OnceLock<bool> = OnceLock::new();
-    let gpui_measurements = GPUI_MEASUREMENTS.get_or_init(|| {
-        env::var("GPUI_MEASUREMENTS")
-            .map(|measurements| measurements == "1" || measurements == "true")
-            .unwrap_or(false)
-    });
+    let gpui_measurements = GPUI_MEASUREMENTS.get_or_init(|| env_flag("GPUI_MEASUREMENTS"));
 
     if *gpui_measurements {
         let start = Instant::now();
@@ -749,5 +756,20 @@ mod logging_tests {
 
     fn assert_logged(line: u32, message: &str) {
         assert_eq!(RECORDS.take(), [(Some(line), message.to_owned())]);
+    }
+}
+
+#[cfg(test)]
+mod env_flag_tests {
+    use super::is_flag_enabled;
+
+    #[test]
+    fn empty_zero_and_false_turn_a_flag_off() {
+        for value in ["1", "true", "TRUE", "yes", "00"] {
+            assert!(is_flag_enabled(value.as_ref()), "{value:?}");
+        }
+        for value in ["", "0", "false", "False"] {
+            assert!(!is_flag_enabled(value.as_ref()), "{value:?}");
+        }
     }
 }

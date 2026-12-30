@@ -2,15 +2,16 @@
 //!
 //! Each cached view, each deferred draw, and the window root owns a [`FrameRecord`]
 //! stored in a [`SlotMap`]. Hot per-view lanes (`hitboxes`, `mouse_listeners`,
-//! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
-//! on [`FrameRecord`]; rare lanes (`tooltip_requests`, `deferred_draws`, `input_handlers`,
-//! `cursor_styles`, `tab_stops`, `painted_images`, `window_control_hitboxes`,
-//! `native_view_hitboxes`, `debug_bounds`) live in [`SparseSecondaryMap`]s so empty views
-//! pay zero bytes and absent lanes skip in O(1).
+//! `painted_hovers`, `paint_operations`, `dispatch_nodes`, `element_states`,
+//! `layout_scopes`) live directly on [`FrameRecord`]; rare lanes (`tooltip_requests`,
+//! `deferred_draws`, `input_handlers`, `cursor_styles`, `tab_stops`, `painted_images`,
+//! `window_control_hitboxes`, `native_view_hitboxes`, `debug_bounds`) live in
+//! [`SparseSecondaryMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
 
 use super::{
     AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
     TooltipRequest,
+    hover::PaintedHover,
     tab_stop::{TabStopMap, TabStopOperation},
 };
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -112,7 +113,6 @@ pub(crate) struct OuterGroupBinding {
     /// Ancestor record steps above this record (`u32::MAX` for absent groups).
     ancestor_levels: u32,
     was_containing_mouse: bool,
-    was_hovered: bool,
 }
 
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
@@ -120,6 +120,7 @@ pub(crate) struct OuterGroupBinding {
 pub(crate) struct FrameRecord {
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
+    pub(crate) painted_hovers: Vec<PaintedHover>,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
@@ -127,10 +128,21 @@ pub(crate) struct FrameRecord {
     pub(crate) layout_scopes: Vec<PathHash>,
     pub(crate) prepaint_children: Vec<Child>,
     pub(crate) paint_children: Vec<Child>,
+    /// The record this one was last prepainted or reused in. For a deferred draw, the record that
+    /// deferred it, since that is what brings it back on reuse.
+    parent: FrameRecordId,
     last_used_frame: u64,
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
+}
+
+/// What a record held before a transaction reused it, restored on rollback.
+struct ReusedRecord {
+    id: FrameRecordId,
+    parent: FrameRecordId,
+    last_used_frame: u64,
+    painted: bool,
 }
 
 /// Snapshot of the current record's prepaint progress for [`super::Window::transact`] rollback.
@@ -163,7 +175,7 @@ pub(crate) struct FrameRecords {
     frame_generation: u64,
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
-    reused_in_tx: Vec<(FrameRecordId, u64, bool)>,
+    reused_in_tx: Vec<ReusedRecord>,
     touched_states_in_tx: Vec<(ElementStateId, FrameRecordId)>,
     sweep_stack: Vec<(FrameRecordId, bool)>,
     taken_input_handler: Option<(FrameRecordId, usize)>,
@@ -251,6 +263,22 @@ impl FrameRecords {
         self.records.get(id)
     }
 
+    /// Whether `id` is part of the frame being drawn, by itself or inside a reused record. Reuse
+    /// marks only the outermost record, so this looks through the parents.
+    pub(crate) fn is_used_this_frame(&self, id: FrameRecordId) -> bool {
+        let mut current = self.records.get(id);
+        while let Some(record) = current {
+            if record.last_used_frame == self.frame_generation {
+                return true;
+            }
+            if !record.painted {
+                return false;
+            }
+            current = self.records.get(record.parent);
+        }
+        false
+    }
+
     pub(crate) fn is_reusable(&self, id: FrameRecordId) -> bool {
         self.records.get(id).is_some_and(|record| record.painted)
     }
@@ -261,7 +289,6 @@ impl FrameRecords {
         hitbox_id: HitboxId,
         push_depth: usize,
         was_containing_mouse: bool,
-        was_hovered: bool,
     ) -> Rc<Cell<HitboxId>> {
         let ancestor_levels = (self.open.len() - push_depth) as u32;
         self.mark_ancestors_have_outer_groups(push_depth);
@@ -279,7 +306,6 @@ impl FrameRecords {
             hitbox: Some(hitbox.clone()),
             ancestor_levels,
             was_containing_mouse,
-            was_hovered,
         });
         hitbox
     }
@@ -301,7 +327,6 @@ impl FrameRecords {
             hitbox: None,
             ancestor_levels: u32::MAX,
             was_containing_mouse: false,
-            was_hovered: false,
         });
     }
 
@@ -309,10 +334,9 @@ impl FrameRecords {
         &self,
         id: FrameRecordId,
         cur_depth: u32,
-        is_prev_hovered: &impl Fn(HitboxId) -> bool,
         lookup: &impl Fn(&SharedString) -> Option<(u32, bool)>,
     ) -> bool {
-        self.outer_groups_match_at(id, cur_depth, 0, is_prev_hovered, lookup)
+        self.outer_groups_match_at(id, cur_depth, 0, lookup)
     }
 
     fn outer_groups_match_at(
@@ -320,7 +344,6 @@ impl FrameRecords {
         id: FrameRecordId,
         cur_depth: u32,
         rel_depth: u32,
-        is_prev_hovered: &impl Fn(HitboxId) -> bool,
         lookup: &impl Fn(&SharedString) -> Option<(u32, bool)>,
     ) -> bool {
         let Some(record) = self.records.get(id) else {
@@ -334,14 +357,12 @@ impl FrameRecords {
                 if binding.ancestor_levels <= rel_depth {
                     continue;
                 }
-                if let Some(hitbox) = &binding.hitbox {
+                if binding.hitbox.is_some() {
                     let expected_depth =
                         (cur_depth + 1 + rel_depth).checked_sub(binding.ancestor_levels);
-                    if is_prev_hovered(hitbox.get()) != binding.was_hovered
-                        || expected_depth.is_none_or(|depth| {
-                            lookup(&binding.name) != Some((depth, binding.was_containing_mouse))
-                        })
-                    {
+                    if expected_depth.is_none_or(|depth| {
+                        lookup(&binding.name) != Some((depth, binding.was_containing_mouse))
+                    }) {
                         return false;
                     }
                 } else if lookup(&binding.name).is_some() {
@@ -350,13 +371,7 @@ impl FrameRecords {
             }
         }
         for child in &record.prepaint_children {
-            if !self.outer_groups_match_at(
-                child.record,
-                cur_depth,
-                rel_depth + 1,
-                is_prev_hovered,
-                lookup,
-            ) {
+            if !self.outer_groups_match_at(child.record, cur_depth, rel_depth + 1, lookup) {
                 return false;
             }
         }
@@ -367,7 +382,7 @@ impl FrameRecords {
         &self,
         id: FrameRecordId,
         cur_depth: u32,
-        rebind: &mut impl FnMut(&SharedString, Option<&Cell<HitboxId>>, bool, u32),
+        rebind: &mut impl FnMut(&SharedString, Option<&Cell<HitboxId>>, u32),
     ) {
         self.rebind_outer_groups_at(id, cur_depth, 0, rebind);
     }
@@ -377,7 +392,7 @@ impl FrameRecords {
         id: FrameRecordId,
         cur_depth: u32,
         rel_depth: u32,
-        rebind: &mut impl FnMut(&SharedString, Option<&Cell<HitboxId>>, bool, u32),
+        rebind: &mut impl FnMut(&SharedString, Option<&Cell<HitboxId>>, u32),
     ) {
         let Some(record) = self.records.get(id) else {
             return;
@@ -390,12 +405,7 @@ impl FrameRecords {
                 if binding.ancestor_levels > rel_depth {
                     let provider_depth =
                         (cur_depth + 1 + rel_depth).saturating_sub(binding.ancestor_levels);
-                    rebind(
-                        &binding.name,
-                        binding.hitbox.as_deref(),
-                        binding.was_hovered,
-                        provider_depth,
-                    );
+                    rebind(&binding.name, binding.hitbox.as_deref(), provider_depth);
                 }
             }
         }
@@ -437,6 +447,7 @@ impl FrameRecords {
         let prev_root = self.root;
         self.frame_generation = self.frame_generation.wrapping_add(1).max(1);
         let mut root_record = self.root_pool.take().unwrap_or_default();
+        root_record.parent = FrameRecordId::default();
         root_record.last_used_frame = self.frame_generation;
         root_record.painted = false;
         root_record.has_outer_groups = false;
@@ -511,6 +522,7 @@ impl FrameRecords {
         record.painted = false;
         record.has_outer_groups = false;
         record.mouse_listeners.clear();
+        record.painted_hovers.clear();
         record.paint_operations.clear();
         freed
             .cleared_paint_dispatch_nodes
@@ -530,6 +542,7 @@ impl FrameRecords {
         }
         record.hitboxes.clear();
         record.mouse_listeners.clear();
+        record.painted_hovers.clear();
         record.paint_operations.clear();
         record.dispatch_nodes.clear();
         record.element_states.clear();
@@ -584,8 +597,9 @@ impl FrameRecords {
         self.recycle(record, is_root);
     }
 
-    fn allocate(&mut self) -> FrameRecordId {
+    fn allocate(&mut self, parent: FrameRecordId) -> FrameRecordId {
         let mut record = self.record_pool.pop().unwrap_or_default();
+        record.parent = parent;
         record.last_used_frame = self.frame_generation;
         record.painted = false;
         record.has_outer_groups = false;
@@ -607,7 +621,7 @@ impl FrameRecords {
     /// Allocates a new child record attached to the current record and makes it active
     /// until [`Self::end_record`].
     pub(crate) fn begin_prepaint(&mut self) -> FrameRecordId {
-        let id = self.allocate();
+        let id = self.allocate(self.current);
         self.attach_prepaint_child(id);
         self.open.push(self.current);
         self.current = id;
@@ -616,8 +630,12 @@ impl FrameRecords {
 
     /// Allocates a standalone record (not yet attached to `current.prepaint_children`)
     /// for deferred draws, which are attached in priority order once all rounds finish.
-    pub(crate) fn begin_standalone_prepaint(&mut self) -> FrameRecordId {
-        let id = self.allocate();
+    /// `deferred_in` is the record that deferred the draw.
+    pub(crate) fn begin_standalone_prepaint(
+        &mut self,
+        deferred_in: FrameRecordId,
+    ) -> FrameRecordId {
+        let id = self.allocate(deferred_in);
         self.open.push(self.current);
         self.current = id;
         id
@@ -633,7 +651,24 @@ impl FrameRecords {
     /// for this frame.
     pub(crate) fn reuse_prepaint(&mut self, id: FrameRecordId) {
         self.mark_used(id);
+        self.take_from_parent(id);
         self.attach_prepaint_child(id);
+    }
+
+    /// Moves `id` into the current record. The records it was in can no longer be reused, or `id`
+    /// would be in the frame twice.
+    fn take_from_parent(&mut self, id: FrameRecordId) {
+        let Some(record) = self.records.get_mut(id) else {
+            return;
+        };
+        let mut ancestor = mem::replace(&mut record.parent, self.current);
+        while let Some(record) = self.records.get_mut(ancestor)
+            && record.painted
+            && record.last_used_frame != self.frame_generation
+        {
+            record.painted = false;
+            ancestor = record.parent;
+        }
     }
 
     /// Marks a standalone record (such as a reused deferred draw) live for this frame
@@ -643,7 +678,12 @@ impl FrameRecords {
             let prev = record.last_used_frame;
             if prev != self.frame_generation {
                 if self.tx_depth > 0 {
-                    self.reused_in_tx.push((id, prev, record.painted));
+                    self.reused_in_tx.push(ReusedRecord {
+                        id,
+                        parent: record.parent,
+                        last_used_frame: prev,
+                        painted: record.painted,
+                    });
                 }
                 record.last_used_frame = self.frame_generation;
                 record.painted = false;
@@ -726,6 +766,19 @@ impl FrameRecords {
         let after = self.records[self.current].paint_children.len() as u32;
         Self::sparse_entry(&mut self.input_handlers, self.current)
             .push((after, CheckoutSlot::Present(handler)));
+    }
+
+    #[inline]
+    pub(crate) fn push_painted_hover(&mut self, painted: PaintedHover) {
+        self.records[self.current].painted_hovers.push(painted);
+    }
+
+    /// The hover styles in the rendered frame. Call this between frames, when no records of an
+    /// earlier frame are left.
+    pub(crate) fn painted_hovers(&self) -> impl Iterator<Item = &PaintedHover> {
+        self.records
+            .values()
+            .flat_map(|record| &record.painted_hovers)
     }
 
     pub(crate) fn push_cursor_style(&mut self, request: CursorStyleRequest) {
@@ -903,15 +956,20 @@ impl FrameRecords {
             }
         }
 
-        // Restore `last_used_frame` and `painted` on any cached records reused during the
+        // Restore `parent`, `last_used_frame` and `painted` on any cached records reused during the
         // aborted attempt so they remain intact for a retry, and get swept at end-of-frame
         // if never re-attached.
-        for (reused_id, prev_gen, prev_painted) in
-            self.reused_in_tx.drain(checkpoint.reused_in_tx..).rev()
+        for ReusedRecord {
+            id,
+            parent,
+            last_used_frame,
+            painted,
+        } in self.reused_in_tx.drain(checkpoint.reused_in_tx..).rev()
         {
-            if let Some(record) = self.records.get_mut(reused_id) {
-                record.last_used_frame = prev_gen;
-                record.painted = prev_painted;
+            if let Some(record) = self.records.get_mut(id) {
+                record.parent = parent;
+                record.last_used_frame = last_used_frame;
+                record.painted = painted;
             }
         }
 

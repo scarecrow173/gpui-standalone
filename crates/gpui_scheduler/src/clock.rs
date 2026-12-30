@@ -1,6 +1,6 @@
-pub use web_time::{Instant, SystemTime};
+use crate::{Instant, SystemTime};
 
-pub trait Clock {
+pub trait Clock: Send + Sync {
     fn utc_now(&self) -> SystemTime;
     fn now(&self) -> Instant;
 }

@@ -40,7 +40,13 @@ test-support = [
     "dep:futures-concurrency",
     "dep:postage",
 ]
-bench-support = ["headless-renderer", "profiler", "dep:criterion", "dep:bench_metrics"]
+bench-support = [
+    "headless-renderer",
+    "profiler",
+    "gpui_scheduler/bench-support",
+    "dep:criterion",
+    "dep:bench_metrics",
+]
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]
@@ -89,7 +95,6 @@ itertools.workspace = true
 jiff.workspace = true
 log.workspace = true
 num_cpus = "1.13"
-parking = "2.0.0"
 parking_lot.workspace = true
 postage = { workspace = true, features = ["blocking"], optional = true }
 proptest = { workspace = true, optional = true }
@@ -121,7 +126,6 @@ thiserror.workspace = true
 unicode-segmentation.workspace = true
 gpui_util.workspace = true
 hdrhistogram = { workspace = true, optional = true }
-waker-fn = "1.2.0"
 lyon_path = "1.0.19"
 pin-project = "1.1.10"
 spin.workspace = true

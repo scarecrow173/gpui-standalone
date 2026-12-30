@@ -64,9 +64,12 @@ Use these forms on `#[gpui::test(arguments)]`:
 
 - `SEED=<u64>` — chooses the scheduler seed. Use this to reproduce a failure printed as `failing seed: N`. It also seeds injected `StdRng` arguments. For `#[gpui::property_test]`, it controls the scheduler seed and GPUI applies it to the proptest config for deterministic case generation.
 - `ITERATIONS=<usize>` — overrides the `iterations = ...` value at runtime. Use to sweep many seeds without editing the test.
-- `PENDING_TRACES=1` or `PENDING_TRACES=true` — captures and prints pending task traces when the test scheduler panics with `Parking forbidden`. Use this when `run_until_parked()` or teardown reports pending work.
+- `PENDING_TRACES=1` — captures and prints pending task traces when the test scheduler panics with `Parking forbidden`. Use this when `run_until_parked()` or teardown reports pending work.
 - `GPUI_RUN_UNTIL_PARKED_LOG=1` — logs when `allow_parking()` is enabled. Use to find tests that explicitly permit parking/pending work.
 - `DEBUG_SCHEDULER=1` — prints scheduler clock/timer debugging from `gpui_scheduler::TestScheduler`.
+- `SCHEDULER_NONINTERACTIVE=1` — stops printing each seed before it runs. Failing seeds are still printed.
+
+The on/off variables above treat an empty value, `0` and `false` as off and anything else as on. So does `LEAK_BACKTRACE`.
 
 ### General Rust test debugging vars often useful with GPUI tests
 
@@ -100,7 +103,7 @@ Prefer env vars over editing the test when narrowing a reproduction.
 
    When the harness prints `failing seed: <seed>`, switch to `SEED=<seed>` for all future debugging.
 
-5. If the failure is `Parking forbidden`, rerun with pending traces.
+5. If the failure is `Parking forbidden`, read the pending tasks the panic lists, each with its state and spawn location. If that doesn't explain the wait, rerun with pending traces.
 
    ```sh
    PENDING_TRACES=1 cargo -q test -p <crate-name> <test_name> -- --nocapture

@@ -150,7 +150,7 @@ fn probe(
                 )
                 .await?;
             let a = cx.update_window(handle.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window_hwnd(window)
             })?;
             ensure!(a != b && !a.is_invalid() && !b.is_invalid());

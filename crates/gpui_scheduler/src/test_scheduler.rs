@@ -1,25 +1,29 @@
 use crate::{
-    BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
-    Scheduler, SessionId, TestClock, Timer, executor::discard_local,
+    BackgroundExecutor, Clock, DedicatedExecutor, DedicatedOptions, Instant, LocalDispatch,
+    LocalExecutor, LocalSession, Priority, RunnableMeta, Scheduler, SessionId, TestClock, Timer,
+    local_session::{Lifetime, SessionHost, UnstartedSession},
+    seeds::{calculate_seeds, default_seed, print_seed_progress},
 };
 use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
 use futures::channel::oneshot;
+use gpui_util::env_flag;
 use indexmap::IndexMap;
 use parking_lot::{Mutex, MutexGuard};
 use rand::{
     distr::{StandardUniform, uniform::SampleRange, uniform::SampleUniform},
     prelude::*,
 };
+#[cfg(not(target_family = "wasm"))]
+use std::rc::Weak as RcWeak;
 use std::{
     any::type_name_of_val,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet, VecDeque},
-    env,
     fmt::Write,
     future::Future,
-    marker::PhantomData,
     mem,
-    ops::RangeInclusive,
+    ops::{Deref, RangeInclusive},
     pin::Pin,
     rc::Rc,
     sync::{
@@ -32,41 +36,84 @@ use std::{
 };
 
 const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
+const DEBUG_SCHEDULER_VAR_NAME: &str = "DEBUG_SCHEDULER";
 
-/// Owns a [`TestScheduler`] and cancels its outstanding tasks when dropped.
+/// Owns a test's tasks and cancels them when dropped.
 ///
-/// Tasks and executors share the scheduler and can keep it alive from any
-/// thread, so they can't decide when the test is over. This owner does: it isn't
-/// `Send`, so it always cancels tasks on the thread that local futures are bound
-/// to.
+/// Tasks and executors share the [`TestScheduler`] and can keep it alive, so
+/// they can't decide when the test is over. This owner does. Like the
+/// [`TestDriver`] that runs the tasks, it is `!Send`.
 ///
-/// Executors and scheduler handles may outlive the runtime. They can still read
-/// the clock, but new tasks are cancelled without being polled. Session tasks
-/// submitted from another thread are leaked instead, so awaiting them hangs.
+/// Executors, drivers and scheduler handles may outlive the runtime. They can
+/// still read the clock, but new tasks are cancelled without being polled.
 pub struct TestRuntime {
-    scheduler: Arc<TestScheduler>,
-    not_send: PhantomData<Rc<()>>,
+    driver: TestDriver,
 }
 
 impl TestRuntime {
-    /// Creates a scheduler that runs on the current thread.
+    /// Creates a scheduler whose tasks run on the current thread.
     pub fn new(config: TestSchedulerConfig) -> Self {
         Self {
-            scheduler: Arc::new(TestScheduler::new(config)),
-            not_send: PhantomData,
+            driver: TestDriver(Rc::new(DriverState {
+                scheduler: Arc::new(TestScheduler::new(config)),
+                sessions: RefCell::default(),
+            })),
         }
     }
 
-    /// The scheduler, for creating executors and driving their tasks.
+    /// Run a test once using the `SEED` environment variable (defaulting to 0).
+    pub fn once<R>(f: impl AsyncFnOnce(TestDriver) -> R) -> R {
+        Self::with_seed(default_seed(), f)
+    }
+
+    /// Run a test multiple times with sequential seeds starting from the `SEED`
+    /// environment variable (defaulting to 0). `ITERATIONS` overrides
+    /// `default_iterations`.
+    pub fn many<R>(default_iterations: usize, mut f: impl AsyncFnMut(TestDriver) -> R) -> Vec<R> {
+        let print_progress = print_seed_progress();
+        let (seeds, _) = calculate_seeds(default_iterations as u64, &[]);
+
+        seeds
+            .map(|seed| {
+                let mut unwind_safe_f = std::panic::AssertUnwindSafe(&mut f);
+                if print_progress {
+                    eprintln!("Running seed: {seed}");
+                }
+                match std::panic::catch_unwind(move || Self::with_seed(seed, &mut *unwind_safe_f)) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!("\x1b[31mFailing Seed: {seed}\x1b[0m");
+                        std::panic::resume_unwind(error);
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn with_seed<R>(seed: u64, f: impl AsyncFnOnce(TestDriver) -> R) -> R {
+        let runtime = Self::new(TestSchedulerConfig::with_seed(seed));
+        let driver = runtime.driver();
+        let result = driver.block_on(f(driver.clone()));
+        driver.run(); // Ensure spawned tasks finish up before returning in tests
+        runtime.finish();
+        result
+    }
+
+    /// Runs the tasks and creates local executors.
+    pub fn driver(&self) -> &TestDriver {
+        &self.driver
+    }
+
+    /// The part of the scheduler that other threads can use.
     pub fn scheduler(&self) -> &Arc<TestScheduler> {
-        &self.scheduler
+        self.driver.scheduler()
     }
 
     /// Cancels all outstanding tasks, then panics if the scheduler saw
     /// nondeterministic activity. Dropping the runtime skips that check.
     pub fn finish(self) {
-        self.scheduler.close();
-        let mut state = self.scheduler.state.lock();
+        self.driver.close();
+        let mut state = self.driver.state.lock();
         if let Some((message, backtrace)) = &state.non_determinism_error {
             if cfg!(miri) {
                 // miri cannot debug print backtraces with `miri-disable-isolation` enabled
@@ -81,137 +128,35 @@ impl TestRuntime {
 
 impl Drop for TestRuntime {
     fn drop(&mut self) {
-        self.scheduler.close();
+        self.driver.close();
     }
 }
 
 /// A deterministic scheduler, shared by the executors of a test.
 ///
-/// Create one with [`Self::once`], [`Self::many`] or [`TestRuntime::new`]. Only
-/// the thread that created it can run its tasks.
+/// Any thread can hold it, submit work to it and read its clock. Only a
+/// [`TestDriver`] runs that work. Create one with [`TestRuntime::once`],
+/// [`TestRuntime::many`] or [`TestRuntime::new`].
 pub struct TestScheduler {
     clock: Arc<TestClock>,
     rng: Arc<Mutex<StdRng>>,
     state: Arc<Mutex<SchedulerState>>,
     thread: Thread,
+    log_clock: bool,
 }
 
 impl TestScheduler {
-    /// Run a test once with default configuration (seed 0)
-    pub fn once<R>(f: impl AsyncFnOnce(Arc<TestScheduler>) -> R) -> R {
-        Self::with_seed(0, f)
+    /// Run a test once using the `SEED` environment variable (defaulting to 0).
+    #[deprecated(since = "0.4.0", note = "use `TestRuntime::once` instead")]
+    pub fn once<R>(f: impl AsyncFnOnce(TestDriver) -> R) -> R {
+        TestRuntime::once(f)
     }
 
-    /// Run a test multiple times with sequential seeds (0, 1, 2, ...)
-    pub fn many<R>(
-        default_iterations: usize,
-        mut f: impl AsyncFnMut(Arc<TestScheduler>) -> R,
-    ) -> Vec<R> {
-        let num_iterations = std::env::var("ITERATIONS")
-            .map(|iterations| iterations.parse().unwrap())
-            .unwrap_or(default_iterations);
-
-        let seed = std::env::var("SEED")
-            .map(|seed| seed.parse().unwrap())
-            .unwrap_or(0);
-
-        let interactive = !std::env::var("SCHEDULER_NONINTERACTIVE").is_ok();
-
-        (seed..seed + num_iterations as u64)
-            .map(|seed| {
-                let mut unwind_safe_f = std::panic::AssertUnwindSafe(&mut f);
-                if interactive {
-                    eprintln!("Running seed: {seed}");
-                }
-                match std::panic::catch_unwind(move || Self::with_seed(seed, &mut *unwind_safe_f)) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        eprintln!("\x1b[31mFailing Seed: {seed}\x1b[0m");
-                        std::panic::resume_unwind(error);
-                    }
-                }
-            })
-            .collect()
-    }
-
-    fn with_seed<R>(seed: u64, f: impl AsyncFnOnce(Arc<TestScheduler>) -> R) -> R {
-        // Declared first to drop after the test future.
-        let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(seed));
-        let scheduler = runtime.scheduler();
-        let output = std::cell::Cell::new(None);
-        let future = f(scheduler.clone());
-        let future = async {
-            output.set(Some(future.await));
-        };
-        let mut future = std::pin::pin!(future);
-        scheduler.block_until(None, future.as_mut(), None);
-        let result = output.take().expect("test future did not complete");
-        scheduler.run(); // Ensure spawned tasks finish up before returning in tests
-        result
-    }
-
-    fn block_until(
-        &self,
-        session_id: Option<SessionId>,
-        mut future: Pin<&mut dyn Future<Output = ()>>,
-        timeout: Option<Duration>,
-    ) -> bool {
-        self.assert_can_run();
-        if let Some(session_id) = session_id {
-            self.state.lock().blocked_sessions.push(session_id);
-        }
-
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        let awoken = Arc::new(AtomicBool::new(false));
-        let waker = Box::new(TracingWaker {
-            id: None,
-            awoken: awoken.clone(),
-            thread: self.thread.clone(),
-            state: self.state.clone(),
-        });
-        let waker = unsafe { Waker::new(Box::into_raw(waker) as *const (), &WAKER_VTABLE) };
-        let max_ticks = if timeout.is_some() {
-            // Release `state` before locking `rng`: `schedule_*` lock `state` then `rng` and
-            // can be called from other threads, so holding `rng` while locking `state` deadlocks.
-            let timeout_ticks = self.state.lock().timeout_ticks.clone();
-            self.rng.lock().random_range(timeout_ticks)
-        } else {
-            usize::MAX
-        };
-        let mut cx = Context::from_waker(&waker);
-
-        let mut completed = false;
-        for _ in 0..max_ticks {
-            match future.as_mut().poll(&mut cx) {
-                Poll::Ready(()) => {
-                    completed = true;
-                    break;
-                }
-                Poll::Pending => {}
-            }
-
-            let mut stepped = None;
-            while self.rng.lock().random() {
-                let stepped = stepped.get_or_insert(false);
-                if self.step() {
-                    *stepped = true;
-                } else {
-                    break;
-                }
-            }
-
-            let stepped = stepped.unwrap_or(true);
-            let awoken = awoken.swap(false, SeqCst);
-            if !stepped && !awoken && !self.park(deadline) {
-                break;
-            }
-        }
-
-        if session_id.is_some() {
-            self.state.lock().blocked_sessions.pop();
-        }
-
-        completed
+    /// Run a test multiple times with sequential seeds starting from the `SEED`
+    /// environment variable (defaulting to 0).
+    #[deprecated(since = "0.4.0", note = "use `TestRuntime::many` instead")]
+    pub fn many<R>(default_iterations: usize, f: impl AsyncFnMut(TestDriver) -> R) -> Vec<R> {
+        TestRuntime::many(default_iterations, f)
     }
 
     fn new(config: TestSchedulerConfig) -> Self {
@@ -221,12 +166,12 @@ impl TestScheduler {
                 runnables: VecDeque::new(),
                 timers: Vec::new(),
                 parked: IndexMap::new(),
+                unstarted_sessions: BTreeMap::new(),
                 blocked_sessions: Vec::new(),
                 randomize_order: config.randomize_order,
                 allow_parking: config.allow_parking,
                 blocking: BlockingTasks::default(),
                 timeout_ticks: config.timeout_ticks,
-                next_session_id: SessionId(0),
                 capture_pending_traces: config.capture_pending_traces,
                 pending_traces: BTreeMap::new(),
                 next_trace_id: TraceId(0),
@@ -234,11 +179,12 @@ impl TestScheduler {
                 num_cpus_override: None,
                 non_determinism_error: None,
                 phase: Phase::Running,
-                parking_allowed_once: false,
+                parking_allowed_once: config.allow_parking,
                 unparked: false,
             })),
             clock: Arc::new(TestClock::new()),
             thread: thread::current(),
+            log_clock: config.log_clock,
         }
     }
 
@@ -264,10 +210,6 @@ impl TestScheduler {
         self.state.lock().allow_parking = false;
     }
 
-    pub fn parking_allowed(&self) -> bool {
-        self.state.lock().allow_parking
-    }
-
     /// Runs subsequent `spawn_blocking` closures on the native blocking pool.
     /// The rest of the scheduler stays single-threaded. While a worker is
     /// outstanding, the scheduler may park to wait for its result.
@@ -283,32 +225,9 @@ impl TestScheduler {
         self.state.lock().blocking.enabled = false;
     }
 
-    pub fn is_main_thread(&self) -> bool {
-        self.thread.id() == thread::current().id() && self.state.lock().is_main_thread
-    }
-
     /// Override the CPU count for every session. Zero restores the default of four.
     pub fn set_num_cpus(&self, count: usize) {
         self.state.lock().num_cpus_override = std::num::NonZeroUsize::new(count);
-    }
-
-    /// The configured CPU count, if overridden.
-    pub fn num_cpus_override(&self) -> Option<usize> {
-        self.state.lock().num_cpus_override.map(|count| count.get())
-    }
-
-    pub fn allocate_session_id(&self) -> SessionId {
-        let mut state = self.state.lock();
-        state.next_session_id.0 += 1;
-        state.next_session_id
-    }
-
-    /// Create a local executor for this scheduler.
-    ///
-    /// Panics on any thread other than the one that created the scheduler.
-    #[track_caller]
-    pub fn foreground(self: &Arc<Self>) -> LocalExecutor {
-        LocalExecutor::for_session(self.clone(), self.allocate_session_id())
     }
 
     /// Create a background executor for this scheduler
@@ -316,7 +235,7 @@ impl TestScheduler {
         BackgroundExecutor::new(self.clone())
     }
 
-    pub fn yield_random(&self) -> Yield {
+    pub fn yield_random(&self) -> impl Future<Output = ()> + Send + Sync + use<> {
         let rng = &mut *self.rng.lock();
         if rng.random_bool(0.1) {
             Yield(rng.random_range(10..20))
@@ -325,14 +244,271 @@ impl TestScheduler {
         }
     }
 
+    /// Check if there are any pending tasks or timers that could run.
+    pub fn has_pending_tasks(&self) -> bool {
+        let state = self.state.lock();
+        !state.runnables.is_empty() || !state.timers.is_empty() || state.blocking.pending > 0
+    }
+
+    /// Returns counts of (foreground_tasks, background_tasks) currently queued.
+    /// Foreground tasks are those of a session.
+    pub fn pending_task_counts(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        let foreground = state
+            .runnables
+            .iter()
+            .filter(|entry| entry.work.session_id().is_some())
+            .count();
+        let background = state
+            .runnables
+            .iter()
+            .filter(|entry| entry.work.session_id().is_none())
+            .count();
+        (foreground, background)
+    }
+
+    fn schedule(&self, priority: Priority, work: Work) {
+        let session_id = work.session_id();
+        let mut state = self.state.lock();
+        match state.phase {
+            Phase::Running | Phase::Closing => {}
+            Phase::Closed | Phase::Finished => {
+                drop(state);
+                drop(work);
+                assert_correct_thread(&self.thread, &mut self.state.lock());
+                return;
+            }
+        }
+        assert_correct_thread(&self.thread, &mut state);
+
+        let ix = if state.randomize_order {
+            // Tasks of one session stay in order.
+            let start_ix = session_id
+                .and_then(|session_id| {
+                    state
+                        .runnables
+                        .iter()
+                        .rposition(|task| task.work.session_id() == Some(session_id))
+                })
+                .map_or(0, |ix| ix + 1);
+            self.rng
+                .lock()
+                .random_range(start_ix..=state.runnables.len())
+        } else {
+            state.runnables.len()
+        };
+        state
+            .runnables
+            .insert(ix, ScheduledRunnable { priority, work });
+        state.unparked = true;
+        drop(state);
+        self.thread.unpark();
+    }
+
+    /// Lets a session request turns from any thread.
+    fn turn_requests(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> impl Fn(LocalDispatch) + Send + Sync + use<> {
+        let scheduler = Arc::downgrade(self);
+        move |_dispatch| {
+            if let Some(scheduler) = scheduler.upgrade() {
+                scheduler.schedule(Priority::default(), Work::SessionTurn(session_id));
+            }
+        }
+    }
+}
+
+/// Runs the tasks of a [`TestScheduler`].
+///
+/// It owns the scheduler's local sessions, so it is `!Send`. That keeps a test's
+/// tasks on one thread. Clones drive the same scheduler. After its
+/// [`TestRuntime`] is gone, the driver cancels new tasks without polling them.
+#[derive(Clone)]
+pub struct TestDriver(Rc<DriverState>);
+
+struct DriverState {
+    scheduler: Arc<TestScheduler>,
+    /// Started sessions, including finished ones until another session starts.
+    /// Never borrowed while a session is used.
+    sessions: RefCell<BTreeMap<SessionId, Rc<LocalSession>>>,
+}
+
+impl Deref for TestDriver {
+    type Target = TestScheduler;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.scheduler
+    }
+}
+
+struct WeakDriver {
+    #[cfg(not(target_family = "wasm"))]
+    driver: RcWeak<DriverState>,
+    #[cfg(not(target_family = "wasm"))]
+    scheduler: Arc<TestScheduler>,
+}
+
+impl SessionHost for WeakDriver {
+    fn unwinds_panics(&self) -> bool {
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn block(
+        &self,
+        _scheduler: &dyn Scheduler,
+        session_id: SessionId,
+        future: Pin<&mut dyn Future<Output = ()>>,
+        timeout: Option<Duration>,
+    ) {
+        let driver = match self.driver.upgrade() {
+            Some(state) => TestDriver(state),
+            None => TestDriver(Rc::new(DriverState {
+                scheduler: self.scheduler.clone(),
+                sessions: RefCell::default(),
+            })),
+        };
+        driver.block(Some(session_id), future, timeout);
+    }
+}
+
+impl TestDriver {
+    /// The part of the scheduler that other threads can use.
+    pub fn scheduler(&self) -> &Arc<TestScheduler> {
+        &self.0.scheduler
+    }
+
+    /// Creates a background executor for this scheduler.
+    pub fn background(&self) -> BackgroundExecutor {
+        self.0.scheduler.background()
+    }
+
+    /// Creates a local executor with a session of its own, which stays open while
+    /// it has tasks or executors.
+    pub fn foreground(&self) -> LocalExecutor {
+        self.create_session(Lifetime::Work).executor()
+    }
+
+    /// Creates a session that this driver gives its turns, and that the caller
+    /// can end before the test is over.
+    ///
+    /// The driver shares the session, so dropping the returned handle doesn't
+    /// cancel its tasks. Call [`LocalSession::close`] or
+    /// [`LocalSession::close_at_exit`] for that.
+    pub fn foreground_session(&self) -> Rc<LocalSession> {
+        self.create_session(Lifetime::Owner)
+    }
+
+    fn create_session(&self, lifetime: Lifetime) -> Rc<LocalSession> {
+        let session_id = SessionId::next();
+        let session = Rc::new(LocalSession::with_host(
+            session_id,
+            self.0.scheduler.clone(),
+            self.session_host(),
+            lifetime,
+            self.0.scheduler.turn_requests(session_id),
+        ));
+        let phase = self.state.lock().phase;
+        match phase {
+            Phase::Running | Phase::Closing => {
+                self.add_session(session_id, session.clone());
+            }
+            Phase::Closed | Phase::Finished => session.close(),
+        }
+        session
+    }
+
+    /// Runs tasks until the future completes. See [`TestScheduler::allow_parking`]
+    /// for waiting on other threads.
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let output = Cell::new(None);
+        let future = async {
+            output.set(Some(future.await));
+        };
+        self.block(None, std::pin::pin!(future), None);
+        output.take().expect("block_on future did not complete")
+    }
+
+    /// Runs tasks until the future completes, or returns `false` on timeout.
+    /// Tasks of the given session don't run meanwhile.
+    ///
+    /// If the future can't make progress before the timeout and no other tasks or
+    /// timers remain, this panics unless parking is allowed. If it is, this waits
+    /// for other threads, which allows testing a mix of deterministic and
+    /// nondeterministic behavior, such as I/O in an otherwise deterministic test.
+    pub(crate) fn block(
+        &self,
+        session_id: Option<SessionId>,
+        mut future: Pin<&mut dyn Future<Output = ()>>,
+        timeout: Option<Duration>,
+    ) -> bool {
+        let _unblock = session_id.map(|session_id| {
+            self.state.lock().blocked_sessions.push(session_id);
+            mem::DropGuard::new(&self.state, move |state| {
+                let popped = state.lock().blocked_sessions.pop();
+                debug_assert_eq!(popped, Some(session_id));
+            })
+        });
+
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let awoken = Arc::new(AtomicBool::new(false));
+        let waker = Box::new(TracingWaker {
+            id: None,
+            awoken: awoken.clone(),
+            thread: self.thread.clone(),
+            state: self.state.clone(),
+        });
+        // SAFETY: `Box::into_raw` produces a heap-allocated `TracingWaker` matching `WAKER_VTABLE`'s pointer contract.
+        let waker = unsafe { Waker::new(Box::into_raw(waker) as *const (), &WAKER_VTABLE) };
+        let max_ticks = if timeout.is_some() {
+            // Release `state` before locking `rng`: `schedule_*` lock `state` then `rng` and
+            // can be called from other threads, so holding `rng` while locking `state` deadlocks.
+            let timeout_ticks = self.state.lock().timeout_ticks.clone();
+            self.rng.lock().random_range(timeout_ticks)
+        } else {
+            usize::MAX
+        };
+        let mut cx = Context::from_waker(&waker);
+
+        let mut completed = false;
+        for _ in 0..max_ticks {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(()) => {
+                    completed = true;
+                    break;
+                }
+                Poll::Pending => {}
+            }
+
+            let mut stepped = None;
+            while self.rng.lock().random() {
+                let stepped = stepped.get_or_insert(false);
+                if self.tick() {
+                    *stepped = true;
+                } else {
+                    break;
+                }
+            }
+
+            let stepped = stepped.unwrap_or(true);
+            let awoken = awoken.swap(false, SeqCst);
+            if !stepped && !awoken && !self.park(deadline) {
+                break;
+            }
+        }
+
+        completed
+    }
+
     pub fn run(&self) {
-        while self.step() {
+        while self.tick() {
             // Continue until no work remains
         }
     }
 
     pub fn run_with_clock_advancement(&self) {
-        while self.step() || self.advance_clock_to_next_timer() {
+        while self.tick() || self.advance_clock_to_next_timer() {
             // Continue until no work remains
         }
     }
@@ -349,35 +525,7 @@ impl TestScheduler {
         self.step_filtered(StepFilter::BackgroundOnly)
     }
 
-    /// Check if there are any pending tasks or timers that could run.
-    pub fn has_pending_tasks(&self) -> bool {
-        let state = self.state.lock();
-        !state.runnables.is_empty() || !state.timers.is_empty() || state.blocking.pending > 0
-    }
-
-    /// Returns counts of (foreground_tasks, background_tasks) currently queued.
-    /// Foreground tasks are those with a session_id, background tasks have none.
-    pub fn pending_task_counts(&self) -> (usize, usize) {
-        let state = self.state.lock();
-        let foreground = state
-            .runnables
-            .iter()
-            .filter(|r| r.session_id.is_some())
-            .count();
-        let background = state
-            .runnables
-            .iter()
-            .filter(|r| r.session_id.is_none())
-            .count();
-        (foreground, background)
-    }
-
-    fn step(&self) -> bool {
-        self.step_filtered(StepFilter::All)
-    }
-
     fn step_filtered(&self, filter: StepFilter) -> bool {
-        self.assert_can_run();
         let (elapsed_count, runnables_before) = {
             let mut state = self.state.lock();
             let end_ix = state
@@ -394,7 +542,7 @@ impl TestScheduler {
 
         if elapsed_count > 0 {
             let runnables_after = self.state.lock().runnables.len();
-            if std::env::var("DEBUG_SCHEDULER").is_ok() {
+            if self.log_clock {
                 eprintln!(
                     "[scheduler] Expired {} timers at {:?}, runnables: {} -> {}",
                     elapsed_count,
@@ -421,7 +569,7 @@ impl TestScheduler {
                 .iter()
                 .enumerate()
                 .filter(|(_, runnable)| {
-                    if let Some(session_id) = runnable.session_id {
+                    if let Some(session_id) = runnable.work.session_id() {
                         match filter {
                             StepFilter::All => {}
                             StepFilter::BackgroundOnly => return false,
@@ -480,22 +628,95 @@ impl TestScheduler {
                 Phase::Closing | Phase::Closed | Phase::Finished => {
                     // A destructor is driving the scheduler. Cancel the task, so
                     // that waiting for it still makes progress.
-                    drop(runnable);
+                    match runnable.work {
+                        Work::Background(runnable) => drop(runnable),
+                        Work::SessionTurn(session_id) => {
+                            let unstarted =
+                                self.state.lock().unstarted_sessions.remove(&session_id);
+                            let started = self.0.sessions.borrow_mut().remove(&session_id);
+                            if let Some(session) = &started {
+                                session.close();
+                            }
+                            drop((unstarted, started));
+                        }
+                    }
                     return true;
                 }
             }
-            let is_foreground = runnable.session_id.is_some();
+            let is_foreground = runnable.work.session_id().is_some();
             let was_main_thread = self.state.lock().is_main_thread;
             self.state.lock().is_main_thread = is_foreground;
             // Restore on unwind too: teardown still runs destructors after a panic.
             let _restore = mem::DropGuard::new(&self.state, |state| {
                 state.lock().is_main_thread = was_main_thread;
             });
-            self.run_and_track(runnable.runnable);
+            match runnable.work {
+                Work::Background(runnable) => self.run_and_track(runnable),
+                Work::SessionTurn(session_id) => {
+                    // A finished session can have turns left that it no longer needs.
+                    if let Some(session) = self.session(session_id) {
+                        session.turn();
+                    }
+                }
+            }
             return true;
         }
 
         false
+    }
+
+    fn session_host(&self) -> Box<dyn SessionHost> {
+        Box::new(WeakDriver {
+            #[cfg(not(target_family = "wasm"))]
+            driver: Rc::downgrade(&self.0),
+            #[cfg(not(target_family = "wasm"))]
+            scheduler: self.0.scheduler.clone(),
+        })
+    }
+
+    /// Finds a session, starting it on its first turn.
+    fn session(&self, session_id: SessionId) -> Option<Rc<LocalSession>> {
+        let seed = self.state.lock().unstarted_sessions.remove(&session_id);
+        match seed {
+            Some(seed) => {
+                let session =
+                    Rc::new(seed.start(session_id, self.0.scheduler.clone(), self.session_host()));
+                self.add_session(session_id, session.clone());
+                Some(session)
+            }
+            None => self.0.sessions.borrow().get(&session_id).cloned(),
+        }
+    }
+
+    /// Replaces the sessions that finished since the last call. An idle session
+    /// that loses its last executor doesn't get another turn to notice it in.
+    fn add_session(&self, session_id: SessionId, session: Rc<LocalSession>) {
+        let mut sessions = self.0.sessions.borrow_mut();
+        let finished: Vec<_> = sessions
+            .extract_if(.., |_, session| {
+                // Someone who shares an open session can still submit work to it.
+                session.is_closed() || (Rc::strong_count(session) == 1 && session.is_finished())
+            })
+            .collect();
+        sessions.insert(session_id, session);
+        drop(sessions);
+        drop(finished);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_session_count(&self) -> usize {
+        self.0.sessions.borrow().len() + self.state.lock().unstarted_sessions.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn driver_strong_count(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn driver_dropped_probe(&self) -> impl Fn() -> bool + use<> {
+        let weak = Rc::downgrade(&self.0);
+        move || weak.upgrade().is_none()
     }
 
     /// Runs a task and remembers it if it parks, so that teardown can reach it
@@ -503,6 +724,7 @@ impl TestScheduler {
     fn run_and_track(&self, runnable: Runnable<RunnableMeta>) {
         let key = runnable.waker().data().addr();
         let waker = runnable.weak_waker();
+        let metadata = *runnable.metadata();
         self.state.lock().parked.swap_remove(&key);
         runnable.run();
 
@@ -513,7 +735,7 @@ impl TestScheduler {
         let mut state = self.state.lock();
         match state.phase {
             Phase::Running => {
-                state.parked.insert(key, waker);
+                state.parked.insert(key, (waker, metadata));
             }
             Phase::Closing | Phase::Closed | Phase::Finished => {
                 // The task dropped the runtime while it ran, so it is the only
@@ -539,97 +761,46 @@ impl TestScheduler {
                 Phase::Closed | Phase::Finished => return,
             }
         }
+        let finish_on_unwind = mem::DropGuard::new(self, TestDriver::drain_until_closed);
+        self.drain_until_closed();
+        mem::DropGuard::dismiss(finish_on_unwind);
+    }
+
+    fn drain_until_closed(&self) {
         // Destructors may spawn or wake tasks. Keep queueing those until nothing
         // is left, so that no task is destroyed inside the call that wakes it.
         loop {
+            // Pop one session at a time so unclosed sibling sessions stay addressable
+            // if a destructor drives the scheduler while closing.
+            let next_session = self.0.sessions.borrow_mut().pop_first();
+            if let Some((_, session)) = next_session {
+                session.close();
+                continue;
+            }
             let mut state = self.state.lock();
+            let unstarted_sessions = mem::take(&mut state.unstarted_sessions);
             let runnables = mem::take(&mut state.runnables);
             let timers = mem::take(&mut state.timers);
             let parked = mem::take(&mut state.parked);
-            if runnables.is_empty() && timers.is_empty() && parked.is_empty() {
+            if unstarted_sessions.is_empty()
+                && runnables.is_empty()
+                && timers.is_empty()
+                && parked.is_empty()
+            {
                 state.phase = Phase::Closed;
                 break;
             }
             drop(state);
             drop(timers);
             drop(runnables);
+            drop(unstarted_sessions);
             // Waking a task queues it, and the next iteration drops the queue.
-            for waker in parked.into_values() {
+            for (waker, _) in parked.into_values() {
                 if let Some(waker) = waker.upgrade() {
                     waker.wake();
                 }
             }
         }
-    }
-
-    #[track_caller]
-    fn assert_can_run(&self) {
-        assert_eq!(
-            thread::current().id(),
-            self.thread.id(),
-            "a test scheduler can only run on the thread that created it"
-        );
-    }
-
-    /// A local task is bound to the thread that spawns it. The scheduler can't
-    /// run a task from another thread, and dropping it would abort the process.
-    #[track_caller]
-    pub(crate) fn assert_can_create_local_executor(&self) {
-        assert_eq!(
-            thread::current().id(),
-            self.thread.id(),
-            "a test scheduler's local executors can only be created on the thread that created it"
-        );
-    }
-
-    fn schedule(
-        &self,
-        session_id: Option<SessionId>,
-        priority: Priority,
-        runnable: Runnable<RunnableMeta>,
-    ) {
-        let mut state = self.state.lock();
-        match state.phase {
-            Phase::Running | Phase::Closing => {}
-            Phase::Closed | Phase::Finished => {
-                drop(state);
-                match session_id {
-                    Some(_) => discard_local(runnable, self.thread.id()),
-                    None => drop(runnable),
-                }
-                assert_correct_thread(&self.thread, &mut self.state.lock());
-                return;
-            }
-        }
-        assert_correct_thread(&self.thread, &mut state);
-
-        let ix = if state.randomize_order {
-            // Tasks of one session stay in order.
-            let start_ix = session_id
-                .and_then(|session_id| {
-                    state
-                        .runnables
-                        .iter()
-                        .rposition(|task| task.session_id == Some(session_id))
-                })
-                .map_or(0, |ix| ix + 1);
-            self.rng
-                .lock()
-                .random_range(start_ix..=state.runnables.len())
-        } else {
-            state.runnables.len()
-        };
-        state.runnables.insert(
-            ix,
-            ScheduledRunnable {
-                session_id,
-                priority,
-                runnable,
-            },
-        );
-        state.unparked = true;
-        drop(state);
-        self.thread.unpark();
     }
 
     pub fn advance_clock_to_next_timer(&self) -> bool {
@@ -642,10 +813,9 @@ impl TestScheduler {
     }
 
     pub fn advance_clock(&self, duration: Duration) {
-        let debug = std::env::var("DEBUG_SCHEDULER").is_ok();
         let start = self.clock.now();
         let next_now = start + duration;
-        if debug {
+        if self.log_clock {
             let timer_count = self.state.lock().timers.len();
             eprintln!(
                 "[scheduler] advance_clock({:?}) from {:?}, {} pending timers",
@@ -658,7 +828,7 @@ impl TestScheduler {
                 && timer.expiration <= next_now
             {
                 let advance_to = timer.expiration;
-                if debug {
+                if self.log_clock {
                     eprintln!(
                         "[scheduler] Advancing clock {:?} -> {:?} for timer",
                         self.clock.now(),
@@ -671,7 +841,7 @@ impl TestScheduler {
             }
         }
         self.clock.advance(next_now - self.clock.now());
-        if debug {
+        if self.log_clock {
             eprintln!(
                 "[scheduler] advance_clock done, now at {:?}",
                 self.clock.now()
@@ -748,18 +918,58 @@ impl TestScheduler {
             false
         } else if cfg!(miri) {
             // miri cannot debug print backtraces with `miri-disable-isolation` enabled
-            panic!("Parking forbidden.");
+            panic!("Parking forbidden. {}", self.pending_tasks());
         } else if self.state.lock().capture_pending_traces {
             let mut pending_traces = String::new();
             for (_, trace) in mem::take(&mut self.state.lock().pending_traces) {
                 writeln!(pending_traces, "{:?}", exclude_wakers_from_trace(trace)).unwrap();
             }
-            panic!("Parking forbidden. Pending traces:\n{}", pending_traces);
+            panic!(
+                "Parking forbidden. {}Pending traces:\n{}",
+                self.pending_tasks(),
+                pending_traces
+            );
         } else {
             panic!(
-                "Parking forbidden. Re-run with {PENDING_TRACES_VAR_NAME}=1 to show pending traces"
+                "Parking forbidden. {}Re-run with {PENDING_TRACES_VAR_NAME}=1 to show pending traces",
+                self.pending_tasks()
             );
         }
+    }
+
+    /// Lists the tasks that haven't finished, for the panic that reports that
+    /// none of them can make progress.
+    fn pending_tasks(&self) -> String {
+        let mut pending = String::from("Pending tasks:\n");
+        // Copied out, so that no session is used while `sessions` is borrowed.
+        let sessions: Vec<_> = self
+            .0
+            .sessions
+            .borrow()
+            .iter()
+            .map(|(session_id, session)| (*session_id, session.clone()))
+            .collect();
+        for (session_id, session) in sessions {
+            for task in session.tasks() {
+                writeln!(pending, "  {session_id:?}: {task}").unwrap();
+            }
+        }
+        // Copied out as well: dropping an upgraded waker can schedule its task,
+        // which takes the lock.
+        let parked: Vec<_> = self.state.lock().parked.values().cloned().collect();
+        for (waker, metadata) in parked {
+            // Finished tasks and those that nothing can wake no longer upgrade.
+            if waker.upgrade().is_some() {
+                writeln!(
+                    pending,
+                    "  background: task {} spawned at {}",
+                    metadata.id(),
+                    metadata.location()
+                )
+                .unwrap();
+            }
+        }
+        pending
     }
 }
 
@@ -791,37 +1001,14 @@ fn assert_correct_thread(expected: &Thread, state: &mut SchedulerState) {
 
 impl Scheduler for TestScheduler {
     fn is_main_thread(&self) -> bool {
-        self.is_main_thread()
+        self.thread.id() == thread::current().id() && self.state.lock().is_main_thread
     }
 
     fn num_cpus(&self) -> usize {
-        self.num_cpus_override().unwrap_or(4)
-    }
-
-    /// Block until the given future completes, with an optional timeout. If the
-    /// future is unable to make progress at any moment before the timeout and
-    /// no other tasks or timers remain, we panic unless parking is allowed. If
-    /// parking is allowed, we block up to the timeout or indefinitely if none
-    /// is provided. This is to allow testing a mix of deterministic and
-    /// non-deterministic async behavior, such as when interacting with I/O in
-    /// an otherwise deterministic test.
-    #[cfg(not(target_family = "wasm"))]
-    fn block(
-        &self,
-        session_id: Option<SessionId>,
-        future: Pin<&mut dyn Future<Output = ()>>,
-        timeout: Option<Duration>,
-    ) -> bool {
-        self.block_until(session_id, future, timeout)
-    }
-
-    fn schedule_local(
-        &self,
-        session_id: SessionId,
-        runnable: Runnable<RunnableMeta>,
-        _policy: LocalDispatch,
-    ) {
-        self.schedule(Some(session_id), Priority::default(), runnable);
+        self.state
+            .lock()
+            .num_cpus_override
+            .map_or(4, |count| count.get())
     }
 
     fn schedule_background_with_priority(
@@ -829,7 +1016,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         priority: Priority,
     ) {
-        self.schedule(None, priority, runnable);
+        self.schedule(priority, Work::Background(runnable));
     }
 
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
@@ -885,21 +1072,21 @@ impl Scheduler for TestScheduler {
         self.clock.clone()
     }
 
-    fn start_dedicated_session(
-        self: Arc<Self>,
-        _options: crate::DedicatedOptions,
-    ) -> crate::DedicatedExecutor {
-        let session_id = self.allocate_session_id();
-        let weak_scheduler = Arc::downgrade(&self);
-        let thread = self.thread.id();
-        crate::DedicatedExecutor::simulated(session_id, move |runnable| {
-            match weak_scheduler.upgrade() {
-                Some(scheduler) => {
-                    scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal)
+    fn start_dedicated_session(self: Arc<Self>, _options: DedicatedOptions) -> DedicatedExecutor {
+        let session_id = SessionId::next();
+        let notify = self.turn_requests(session_id);
+        let (executor, seed) = DedicatedExecutor::unstarted(self.clock(), notify);
+        let rejected = {
+            let mut state = self.state.lock();
+            match state.phase {
+                Phase::Running | Phase::Closing => {
+                    state.unstarted_sessions.insert(session_id, seed)
                 }
-                None => discard_local(runnable, thread),
+                Phase::Closed | Phase::Finished => Some(seed),
             }
-        })
+        };
+        drop(rejected);
+        executor
     }
 
     fn as_test(&self) -> Option<&TestScheduler> {
@@ -912,7 +1099,12 @@ pub struct TestSchedulerConfig {
     pub seed: u64,
     pub randomize_order: bool,
     pub allow_parking: bool,
+    /// Record where pending tasks were last polled, to print when parking is
+    /// forbidden. Defaults to the `PENDING_TRACES` environment variable.
     pub capture_pending_traces: bool,
+    /// Print clock advances and expired timers. Defaults to the `DEBUG_SCHEDULER`
+    /// environment variable.
+    pub log_clock: bool,
     pub timeout_ticks: RangeInclusive<usize>,
 }
 
@@ -931,8 +1123,8 @@ impl Default for TestSchedulerConfig {
             seed: 0,
             randomize_order: true,
             allow_parking: false,
-            capture_pending_traces: env::var(PENDING_TRACES_VAR_NAME)
-                .map_or(false, |var| var == "1" || var == "true"),
+            capture_pending_traces: env_flag(PENDING_TRACES_VAR_NAME),
+            log_clock: env_flag(DEBUG_SCHEDULER_VAR_NAME),
             timeout_ticks: 1..=1000,
         }
     }
@@ -945,9 +1137,24 @@ enum StepFilter {
 }
 
 struct ScheduledRunnable {
-    session_id: Option<SessionId>,
     priority: Priority,
-    runnable: Runnable<RunnableMeta>,
+    work: Work,
+}
+
+enum Work {
+    /// Polls a task that isn't bound to a thread.
+    Background(Runnable<RunnableMeta>),
+    /// Gives a session, which owns its futures, one turn.
+    SessionTurn(SessionId),
+}
+
+impl Work {
+    fn session_id(&self) -> Option<SessionId> {
+        match self {
+            Work::Background(_) => None,
+            Work::SessionTurn(session_id) => Some(*session_id),
+        }
+    }
 }
 
 struct ScheduledTimer {
@@ -986,13 +1193,14 @@ struct SchedulerState {
     /// Tasks whose last poll was pending, keyed by the address of the task.
     /// A `WeakWaker` keeps that address from being reused. Addresses vary
     /// between runs, so this needs a map whose iteration order ignores them.
-    parked: IndexMap<usize, WeakWaker>,
+    parked: IndexMap<usize, (WeakWaker, RunnableMeta)>,
+    /// Dedicated sessions, started from any thread, that haven't had a turn yet.
+    unstarted_sessions: BTreeMap<SessionId, UnstartedSession>,
     blocked_sessions: Vec<SessionId>,
     randomize_order: bool,
     allow_parking: bool,
     blocking: BlockingTasks,
     timeout_ticks: RangeInclusive<usize>,
-    next_session_id: SessionId,
     capture_pending_traces: bool,
     next_trace_id: TraceId,
     pending_traces: BTreeMap<TraceId, Backtrace>,
@@ -1071,6 +1279,7 @@ impl TracingWaker {
 
     fn clone_raw(waker: *const ()) -> RawWaker {
         let waker = waker as *const TracingWaker;
+        // SAFETY: `waker` points to a live `Box<TracingWaker>` owned by the borrowed `Waker`.
         let waker = unsafe { &*waker };
         RawWaker::new(
             Box::into_raw(Box::new(waker.clone())) as *const (),
@@ -1079,23 +1288,26 @@ impl TracingWaker {
     }
 
     fn wake_raw(waker: *const ()) {
+        // SAFETY: `waker` transfers ownership of the `Box<TracingWaker>` allocated in `Waker::new` or `clone_raw`.
         let waker = unsafe { Box::from_raw(waker as *mut TracingWaker) };
         waker.wake();
     }
 
     fn wake_by_ref_raw(waker: *const ()) {
         let waker = waker as *const TracingWaker;
+        // SAFETY: `waker` points to a live `Box<TracingWaker>` owned by the borrowed `Waker`.
         let waker = unsafe { &*waker };
         waker.wake_by_ref();
     }
 
     fn drop_raw(waker: *const ()) {
+        // SAFETY: `waker` transfers ownership of the `Box<TracingWaker>` allocated in `Waker::new` or `clone_raw`.
         let waker = unsafe { Box::from_raw(waker as *mut TracingWaker) };
         drop(waker);
     }
 }
 
-pub struct Yield(usize);
+struct Yield(usize);
 
 /// A wrapper around `Arc<Mutex<StdRng>>` that provides convenient methods
 /// for random number generation without requiring explicit locking.

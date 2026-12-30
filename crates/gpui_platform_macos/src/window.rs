@@ -157,6 +157,10 @@ unsafe fn build_classes() {
                 reset_cursor_rects as extern "C" fn(_, Sel),
             );
             decl.add_method(
+                sel!(cursorUpdate:),
+                cursor_update as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
                 sel!(pressureChangeWithEvent:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
@@ -3011,6 +3015,27 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
     }
 }
 
+/// AppKit can send this every frame while a native view moves, and each set
+/// re-renders a customized pointer, so skip the cursor already showing.
+extern "C" fn cursor_update(this: &AnyObject, _: Sel, event: *mut AnyObject) {
+    // SAFETY: AppKit calls this on the main thread for GPUIView instances, whose
+    // WINDOW_STATE_IVAR is initialized when the view is created.
+    unsafe {
+        let window_state = get_window_state(this);
+        let cursor_style = {
+            let lock = window_state.lock();
+            (!native_views::native_view_sets_cursor(&lock)).then_some(lock.cursor_style)
+        };
+        if let Some(style) = cursor_style {
+            let current: *mut AnyObject = msg_send![class!(NSCursor), currentCursor];
+            if current == native_cursor(style) {
+                return;
+            }
+        }
+        let _: () = msg_send![super(this, class!(NSView)), cursorUpdate: event];
+    }
+}
+
 extern "C" fn handle_key_equivalent(
     this: &AnyObject,
     _: Sel,
@@ -3683,7 +3708,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
 }
 
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let lock = window_state.lock();
     let is_active = lock.native_window().isKeyWindow();
@@ -3863,7 +3888,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.request_frame_callback.take() {
@@ -3911,7 +3936,7 @@ extern "C" fn step(view: *mut c_void) {
 }
 
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let mut lock = window_state.lock();
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
@@ -3949,7 +3974,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
 /// for the next `CADisplayLink` tick, as long as GPUI has not already presented
 /// since the previous tick.
 fn draw_after_input(this: &AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     let FrameSource::View(view_link) = &lock.frame_source else {

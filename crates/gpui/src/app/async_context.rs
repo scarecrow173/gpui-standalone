@@ -215,16 +215,34 @@ impl AsyncApp {
         self.update(|cx| cx.update_global(update))
     }
 
-    /// Run something using this entity and cx, when the returned struct is dropped
+    /// Run something using this entity and cx, when the returned struct is dropped.
+    /// If the app is being read or updated at that point, it runs from the foreground
+    /// executor instead. It doesn't run if the entity was released or the app is quitting.
     pub fn on_drop<T: 'static, Callback: FnOnce(&mut T, &mut Context<T>) + 'static>(
         &self,
         entity: &WeakEntity<T>,
         f: Callback,
     ) -> gpui_util::Deferred<impl FnOnce() + use<T, Callback>> {
         let entity = entity.clone();
-        let mut cx = self.clone();
+        let cx = self.clone();
         gpui_util::defer(move || {
-            entity.update(&mut cx, f).ok();
+            // Kept outside the update, so that it's still there if the app is borrowed.
+            let mut callback = Some(f);
+            let result = cx.try_update(|cx| {
+                if let Some(callback) = callback.take() {
+                    entity.update(cx, callback).ok();
+                }
+            });
+            match result {
+                Ok(()) | Err(AppAccessError::Released | AppAccessError::Quitting) => {}
+                Err(AppAccessError::Borrowed { .. }) => {
+                    let Some(callback) = callback else { return };
+                    cx.spawn(async move |cx| {
+                        entity.update(cx, callback).ok();
+                    })
+                    .detach();
+                }
+            }
         })
     }
 }

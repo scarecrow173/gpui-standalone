@@ -8,6 +8,10 @@ to application quit observers or Rust ownership.
 scheduler for the apps they supply when the test returns. Dropping a context
 does not request shutdown or run the scheduler.
 
+Dropping the last context and `ApplicationHandle` of an app cancels its
+unfinished foreground tasks, even if the scheduler lives on. Keep one of them
+while the test needs those tasks.
+
 For apps you create with `TestAppContext::single()`, `TestAppContext::builder().build()` or
 `cx.new_app()`, keep the context alive while processing the quit request.
 Use the same sequence before asserting on shutdown in a macro test:

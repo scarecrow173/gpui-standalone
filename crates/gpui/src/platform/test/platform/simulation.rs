@@ -5,7 +5,7 @@ use super::TestPlatform;
 use crate::CursorStyle;
 use crate::{
     DisplayId, PathPromptOptions, PlatformDisplay as _, PromptButton, SharedString,
-    SystemNotification, SystemNotificationResponse, platform::test::TestDisplay,
+    SystemNotification, SystemNotificationResponse, WindowAppearance, platform::test::TestDisplay,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -32,6 +32,16 @@ impl TestPlatform {
     /// Sets the runtime platform identity reported to the application.
     pub fn set_platform_info(&self, info: crate::PlatformInfo) {
         self.platform_info.set(info);
+    }
+
+    /// Changes the system's light or dark setting. Open windows report the change
+    /// to the application unless [`App::set_window_appearance`] overrides it, and
+    /// windows opened later start with it.
+    ///
+    /// [`App::set_window_appearance`]: crate::App::set_window_appearance
+    pub fn simulate_system_appearance_change(&self, appearance: WindowAppearance) {
+        self.system_appearance.set(appearance);
+        self.update_window_appearances();
     }
 
     /// Returns the last URL the application asked the platform to open.
@@ -280,6 +290,6 @@ impl TestPlatform {
 #[cfg(test)]
 impl TestPlatform {
     pub(crate) fn cursor_style(&self) -> CursorStyle {
-        *self.active_cursor.lock()
+        self.active_cursor.get()
     }
 }

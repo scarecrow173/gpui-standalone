@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# See "Marking a type non-exhaustive" in docs/rust-design.md.
+pattern='#!?\[(cfg_attr\(.*,[[:space:]]*)?non_exhaustive'
+result=$(git grep --no-color --line-number --extended-regexp -e "$pattern" -- '*.rs' || true)
+if [[ -n "${result}" ]]; then
+  echo "${result}"
+  echo "error: don't use #[non_exhaustive]; see docs/rust-design.md" >&2
+  exit 1
+fi

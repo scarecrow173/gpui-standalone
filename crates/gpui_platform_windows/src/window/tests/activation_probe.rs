@@ -168,7 +168,7 @@ impl Target {
             )
             .await?;
         let (hwnd, id, active) = cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             (
                 window_hwnd(window),
                 window.window_handle().window_id(),

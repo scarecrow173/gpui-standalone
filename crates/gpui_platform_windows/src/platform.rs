@@ -25,7 +25,6 @@ use windows::{
         Security::Credentials::*,
         System::{
             Com::*,
-            Ole::*,
             Power::*,
             SystemInformation::*,
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
@@ -50,7 +49,7 @@ use crate::messages::{
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
-use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
+use crate::util::{OleApartment, get_window_long, load_cursor, set_window_long, system_appearance};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
@@ -79,6 +78,8 @@ pub struct WindowsPlatform {
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
     text_scale_listener: RefCell<Option<TextScaleListener>>,
+    /// Declared last, so that the fields above release their COM objects first.
+    _ole: OleApartment,
 }
 
 struct TextScaleListener {
@@ -240,9 +241,7 @@ impl WindowsPlatform {
     fn create(headless: bool) -> Result<Self> {
         let power_subscription = power::Registration::subscribe();
         keep_winrt_factories_loaded()?;
-        unsafe {
-            OleInitialize(None).context("unable to initialize Windows OLE")?;
-        }
+        let ole = OleApartment::new().context("unable to initialize Windows OLE")?;
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?);
 
@@ -289,23 +288,11 @@ impl WindowsPlatform {
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
 
-        let window_resources = if headless {
-            None
-        } else {
-            Some(WindowResources::new(
-                &inner,
-                foreground_executor.clone(),
-                handle,
-                validation_number,
-                inner.windows.clone(),
-                load_icon().unwrap_or_default(),
-            )?)
-        };
-
-        Ok(Self {
+        // From here on, dropping the platform on an error destroys its window.
+        let mut platform = Self {
             inner,
             handle,
-            window_resources,
+            window_resources: None,
             headless_windows: HeadlessWindows::new(foreground_executor.clone()),
             windowing_unavailable: RefCell::new(None),
             initial_windowing: RefCell::new(None),
@@ -318,7 +305,19 @@ impl WindowsPlatform {
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
             text_scale_listener: RefCell::new(None),
-        })
+            _ole: ole,
+        };
+        if !headless {
+            platform.window_resources = Some(WindowResources::new(
+                &platform.inner,
+                platform.foreground_executor.clone(),
+                handle,
+                validation_number,
+                platform.inner.windows.clone(),
+                load_icon().unwrap_or_default(),
+            )?);
+        }
+        Ok(platform)
     }
 
     #[cfg(test)]
@@ -1344,6 +1343,8 @@ impl WindowsPlatformInner {
     }
 
     fn dispatch_next_message(&self) -> bool {
+        self.foreground
+            .recover_lost_wake(Duration::from_millis(10), || self.pump_paint_and_input());
         let mut msg = MSG::default();
         // SAFETY: msg is writable and belongs to the calling thread.
         if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -1585,6 +1586,10 @@ impl Drop for WindowsPlatform {
         self.inner.state.effective_power.borrow_mut().take();
         self.text_scale_listener.get_mut().take();
         self.inner.replace_vsync(None);
+        // The session owns every unfinished foreground future, and one that holds
+        // the platform would keep it and the session alive. Drop them while COM is
+        // still initialized and the platform window can still receive messages.
+        self.inner.foreground.close();
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterSuspendResumeNotification.
@@ -1596,7 +1601,6 @@ impl Drop for WindowsPlatform {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
                 .log_err();
-            OleUninitialize();
         }
     }
 }
@@ -2016,6 +2020,95 @@ mod tests {
             }
         }
         assert_eq!(completed.get(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_task_runs_after_its_wake_could_not_be_posted() -> anyhow::Result<()> {
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, PostQuitMessage, WM_NULL},
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        // Windows caps a thread's queue at 10,000 posted messages by default.
+        let filled = (0..1_000_000).any(|_| {
+            // SAFETY: The message targets this thread's live platform window and carries no payload.
+            unsafe { PostMessageW(Some(platform.handle), WM_NULL, WPARAM(0), LPARAM(0)) }.is_err()
+        });
+        anyhow::ensure!(filled, "the message queue never filled up");
+
+        let completed = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor
+            .spawn({
+                let completed = completed.clone();
+                async move { completed.set(true) }
+            })
+            .detach();
+
+        // SAFETY: Ends this thread's message loop below once its queue is empty.
+        unsafe { PostQuitMessage(0) };
+        while platform.inner.dispatch_next_message() {}
+        assert!(completed.get());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_platform_drops_pending_foreground_tasks_that_hold_it() -> anyhow::Result<()> {
+        use std::rc::Rc;
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let held = Rc::new(());
+        platform
+            .foreground_executor
+            .spawn({
+                let held = held.clone();
+                let inner = platform.inner.clone();
+                async move {
+                    let _held = (held, inner);
+                    std::future::pending::<()>().await;
+                }
+            })
+            .detach();
+        drop(platform);
+        assert_eq!(Rc::strong_count(&held), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_platform_releases_what_it_holds_before_uninitializing_ole() -> anyhow::Result<()>
+    {
+        use std::{cell::Cell, mem::DropGuard, rc::Rc};
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, CoGetApartmentType,
+        };
+
+        fn in_single_threaded_apartment() -> bool {
+            let mut apartment = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            // SAFETY: Both pointers are valid for the call.
+            unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }.is_ok()
+                && matches!(apartment, APTTYPE_STA | APTTYPE_MAINSTA)
+        }
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let ole_initialized_at_release = Rc::new(Cell::new(None));
+        // Stands in for a COM object, such as the drop target helper.
+        let held = DropGuard::new(ole_initialized_at_release.clone(), |initialized| {
+            initialized.set(Some(in_single_threaded_apartment()));
+        });
+        gpui::Platform::on_open_urls(
+            &platform,
+            Box::new(move |_| {
+                let _held = &held;
+            }),
+        );
+        assert!(in_single_threaded_apartment());
+        drop(platform);
+        assert_eq!(ole_initialized_at_release.get(), Some(true));
+        assert!(!in_single_threaded_apartment());
         Ok(())
     }
 

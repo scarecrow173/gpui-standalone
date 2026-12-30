@@ -33,20 +33,25 @@ impl ImageFrame {
 
 impl RenderImage {
     /// Create an image from `image` frames whose channels are already in BGRA order.
+    /// Frames with zero width or height are skipped, since they would produce
+    /// NaN or infinite bounds when painted.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
-        Self::from_frames(data.into().into_iter().map(|frame| {
+        Self::from_frames(data.into().into_iter().filter_map(|frame| {
             let delay = frame.delay().into();
             let buffer = frame.into_buffer();
             let (width, height) = buffer.dimensions();
+            if width == 0 || height == 0 {
+                return None;
+            }
             let mut pixels = buffer.into_raw();
             pixels.truncate(width as usize * height as usize * 4);
-            ImageFrame {
+            Some(ImageFrame {
                 image: BgraImage {
                     size: size(width.into(), height.into()),
                     pixels,
                 },
                 delay,
-            }
+            })
         }))
     }
 
@@ -358,6 +363,43 @@ mod tests {
         let buffer = RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]));
         let image = RenderImage::new([Frame::new(buffer)]);
         assert_eq!(image.as_bytes(0).unwrap(), [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn render_image_new_skips_zero_dimension_frames() {
+        // A zero-dimension frame must not flow into the render pipeline,
+        // where ObjectFit divisions would produce NaN or infinite bounds.
+        let zero_width = RgbaImage::new(0, 10);
+        let zero_height = RgbaImage::new(10, 0);
+        let zero_both = RgbaImage::new(0, 0);
+        let valid = RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255]));
+
+        let image = RenderImage::new(vec![
+            Frame::new(zero_width),
+            Frame::new(zero_height),
+            Frame::new(zero_both),
+            Frame::new(valid),
+        ]);
+
+        // Only the valid frame should remain.
+        assert_eq!(image.frame_count(), 1);
+        assert_eq!(
+            image.size(0),
+            size(crate::DevicePixels(2), crate::DevicePixels(2))
+        );
+        assert_eq!(image.as_bytes(0).unwrap(), [1, 2, 3, 255].repeat(4));
+    }
+
+    #[test]
+    fn render_image_new_all_zero_dimension_frames_yields_empty_image() {
+        let image = RenderImage::new(vec![
+            Frame::new(RgbaImage::new(0, 0)),
+            Frame::new(RgbaImage::new(0, 5)),
+            Frame::new(RgbaImage::new(5, 0)),
+        ]);
+        assert_eq!(image.frame_count(), 0);
+        // Size of a missing frame is the default (0, 0), which is safe.
+        assert_eq!(image.size(0), crate::Size::default());
     }
 
     #[test]

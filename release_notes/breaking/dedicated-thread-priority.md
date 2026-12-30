@@ -17,11 +17,12 @@ for one release. Tests now run this work on the deterministic scheduler, so
 avoid blocking waits. On the web, dedicated work requires threading support
 and runs on a worker without OS priority control.
 
-For custom schedulers, `DedicatedOptions::priority` now uses `ThreadPriority`.
-Convert existing `Priority` values with `.into()` to preserve interactive
-and utility QoS on Apple platforms. Remove `Scheduler::spawn_realtime` from
-custom schedulers. Realtime work now starts through
-`Scheduler::start_dedicated_session` with `ThreadPriority::High`.
+For custom schedulers, `DedicatedOptions::priority` now uses `ThreadPriority`
+(map `Priority::High` to `ThreadPriority::UserInteractive` and `Priority::Low`
+to `ThreadPriority::Utility` to preserve interactive and utility QoS on Apple
+platforms). Remove `Scheduler::spawn_realtime` from custom schedulers. Realtime
+work now starts through `Scheduler::start_dedicated_session` with
+`ThreadPriority::High`.
 
 If you called `scheduler.spawn_realtime(f)` on a `Scheduler` directly, use an
 executor instead. Detach the task, because dropping it cancels the work:

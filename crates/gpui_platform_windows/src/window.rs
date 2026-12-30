@@ -176,7 +176,7 @@ struct WindowsWindowState {
     first_click: Cell<bool>,
     last_reported_capslock: Cell<Option<Capslock>>,
     hovered: Cell<bool>,
-    mouse_tracking: Cell<bool>,
+    mouse_tracking: Cell<Option<MouseArea>>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
 
@@ -279,7 +279,7 @@ impl WindowsWindowState {
             first_click: Cell::new(false),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
-            mouse_tracking: Cell::new(false),
+            mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
@@ -818,7 +818,8 @@ struct Callbacks {
     display_changed: Cell<Option<Box<dyn FnMut()>>>,
     should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
     close: Cell<Option<Box<dyn FnOnce()>>>,
-    hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    hit_test_window_control:
+        Cell<Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>>,
     appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
@@ -1380,19 +1381,27 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
 
-        let hwnd = self.inner.hwnd;
+        let this = Rc::downgrade(&self.inner);
         self.inner
             .resources
             .executor
             .spawn(async move {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                // SAFETY: `GetActiveWindow` queries the calling thread's active window with no pointers.
+                if !this.is_registered() || this.hwnd == unsafe { GetActiveWindow() } {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                    hwnd,
+                    hwnd: this.hwnd,
                     dwFlags: FLASHW_ALL,
                     uCount: 1,
                     dwTimeout: 0,
                 };
-                unsafe { FlashWindowEx(&info).ok().log_err() };
+                // SAFETY: `this` is registered on this UI thread and `info` lives for the call.
+                let _ = unsafe { FlashWindowEx(&info) };
             })
             .detach();
     }
@@ -1451,12 +1460,19 @@ impl PlatformWindow for WindowsWindow {
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
         }
-        let hwnd = self.inner.hwnd;
+        let this = Rc::downgrade(&self.inner);
         self.inner
             .resources
             .executor
             .spawn(async move {
-                unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                if !this.is_registered() {
+                    return;
+                }
+                // SAFETY: `this` is registered on this UI thread and the command takes no pointers.
+                unsafe { ShowWindowAsync(this.hwnd, SW_MINIMIZE).ok().log_err() };
             })
             .detach();
     }
@@ -1550,7 +1566,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.callbacks.close.set(Some(callback));
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         self.inner
             .state
             .callbacks
@@ -1989,6 +2008,13 @@ fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
         }
     }
     files.into_global()
+}
+
+/// The part of a window whose pointer moves and leaves Windows reports separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MouseArea {
+    Client,
+    NonClient,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2544,8 +2570,13 @@ fn apply_background_appearance(
         }
     }
 
-    current.set(next);
-    match next {
+    // Below 22621 nothing draws Mica, and the renderer clears a non-opaque window to alpha 0: a black window.
+    let drawn = match next {
+        MicaBackdrop | MicaAltBackdrop if build_number < 22621 => Opaque,
+        _ => next,
+    };
+    current.set(drawn);
+    match drawn {
         Opaque => set_window_composition_attribute(hwnd, build_number, None, 0),
         Transparent => set_window_composition_attribute(hwnd, build_number, None, 2),
         Blurred => set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4),
@@ -2974,7 +3005,7 @@ mod tests {
                     }
                 })));
                 // A synchronous GPUI draw, unlike WM_PAINT, does not hold DrawCoordinator.
-                cx.update_window(outer.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+                cx.update_window(outer.into(), |_, window, cx| window.draw(cx))?;
                 anyhow::ensure!(task.take().is_none() && !rendered.get());
                 anyhow::ensure!(
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
@@ -3628,7 +3659,7 @@ mod tests {
                     .hit_test_window_control
                     .set(Some(Box::new({
                         let hit_tests = hit_tests.clone();
-                        move || {
+                        move |_| {
                             hit_tests.update(|count| count + 1);
                             Some(WindowControlArea::Close)
                         }
@@ -3783,6 +3814,45 @@ mod tests {
     }
 
     #[test]
+    fn caption_hit_test_uses_the_requested_client_point() -> anyhow::Result<()> {
+        use gpui::WindowControlArea;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{SendMessageW, WM_NCHITTEST},
+        };
+
+        let (hit, observed, expected) = with_custom_title_bar(|window, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let observed = Rc::new(Cell::new(None));
+            inner
+                .state
+                .callbacks
+                .hit_test_window_control
+                .set(Some(Box::new({
+                    let observed = observed.clone();
+                    move |position| {
+                        observed.set(Some(position));
+                        Some(WindowControlArea::Close)
+                    }
+                })));
+            let mut screen = POINT { x: 64, y: 48 };
+            let expected = crate::util::logical_point(64., 48., window.scale_factor());
+            // SAFETY: The HWND belongs to this thread and screen is writable.
+            let hit = unsafe {
+                ClientToScreen(hwnd, &mut screen).ok().unwrap();
+                let point = LPARAM((screen.x as u16 as u32 | (screen.y as u32) << 16) as isize);
+                SendMessageW(hwnd, WM_NCHITTEST, None, Some(point)).0
+            };
+            (hit, observed.get(), expected)
+        })?;
+        assert_eq!(hit, HTCLOSE as isize);
+        assert_eq!(observed, Some(expected));
+        Ok(())
+    }
+
+    #[test]
     fn captured_caption_release_respects_resize_border() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput, WindowControlArea};
         use std::rc::Rc;
@@ -3817,7 +3887,7 @@ mod tests {
                     .state
                     .callbacks
                     .hit_test_window_control
-                    .set(Some(Box::new(|| Some(WindowControlArea::Close))));
+                    .set(Some(Box::new(|_| Some(WindowControlArea::Close))));
                 let border = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(edge))).0;
                 ScreenToClient(hwnd, &mut edge).ok().unwrap();
                 (down, edge, border)
@@ -3838,7 +3908,7 @@ mod tests {
                     .hit_test_window_control
                     .set(Some(Box::new({
                         let hit = hit.clone();
-                        move || hit.get()
+                        move |_| hit.get()
                     })));
                 inner.state.callbacks.input.set(Some(Box::new(move |event| {
                     if matches!(event, PlatformInput::MouseUp(_)) {
@@ -4774,6 +4844,27 @@ mod tests {
         })?;
         assert_eq!(before?, DWMSBT_MAINWINDOW);
         assert_eq!(after?, DWMSBT_NONE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mica_request_below_build_22621_leaves_the_window_opaque() -> anyhow::Result<()> {
+        use gpui::WindowBackgroundAppearance::{
+            MicaAltBackdrop, MicaBackdrop, Opaque, Transparent,
+        };
+
+        let reported = with_custom_title_bar(|_, hwnd, _, platform| {
+            let state = &platform
+                .window_for_test(hwnd)
+                .unwrap()
+                .state
+                .background_appearance;
+            [MicaBackdrop, MicaAltBackdrop, Transparent].map(|requested| {
+                super::apply_background_appearance(hwnd, 19045, state, requested).unwrap();
+                state.get()
+            })
+        })?;
+        assert_eq!(reported, [Opaque, Opaque, Transparent]);
         Ok(())
     }
 

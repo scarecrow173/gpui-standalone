@@ -1,14 +1,17 @@
 use crate::events::EventListenerHandle;
+use crate::idle_timeout::idle_request_timeout_millis;
 use futures::task::AtomicWaker;
 use gpui::{
-    PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
-    ThreadPriority,
+    ForegroundExecutor, ForegroundSession, LocalDispatch, NextIdleTurn, PlatformDispatcher,
+    Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant, ThreadPriority,
+    TurnKind,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::future::poll_fn;
-use std::sync::Arc;
+use std::rc::{Rc, Weak as RcWeak};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak as ArcWeak};
 use std::task::Poll;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
@@ -46,10 +49,285 @@ enum MainThreadItem {
         runnable: RunnableVariant,
         millis: i32,
     },
-    Idle {
-        runnable: RunnableVariant,
-        timeout: Option<Duration>,
+    ForegroundTurn {
+        slot: Arc<WebSessionSlot>,
+        dispatch: LocalDispatch,
     },
+}
+
+struct ActiveIdleRequest {
+    handle: u32,
+    target: NextIdleTurn,
+}
+
+struct WebSlotState {
+    session: RcWeak<ForegroundSession>,
+    idle_request: Option<ActiveIdleRequest>,
+    idle_closure: Option<Closure<dyn Fn(web_sys::IdleDeadline)>>,
+    in_idle_callback: bool,
+    safari_idle_scheduled: bool,
+}
+
+struct WebSessionSlot {
+    main_thread_id: std::thread::ThreadId,
+    state: UnsafeCell<WebSlotState>,
+}
+
+// SAFETY: `state` is initialized, read, and cleared exclusively on
+// `main_thread_id` (the browser window thread). Worker threads only clone and
+// drop `Arc<WebSessionSlot>` without accessing `state`, and `!Send`
+// `WebForegroundSession` holds `Arc<WebSessionSlot>` and resets `state.session`
+// to `RcWeak::new()` (whose `Drop` touches no `Rc` allocation) and drops
+// `idle_closure` on `main_thread_id` before any worker thread can drop the
+// final `Arc<WebSessionSlot>`.
+unsafe impl Send for WebSessionSlot {}
+// SAFETY: See `Send` impl above.
+unsafe impl Sync for WebSessionSlot {}
+
+impl WebSessionSlot {
+    fn run_normal_turn(self: &Arc<Self>, window: &web_sys::Window) {
+        debug_assert_eq!(std::thread::current().id(), self.main_thread_id);
+        // SAFETY: Only called on `self.main_thread_id`; the borrow of `self.state`
+        // ends before `turn_kind` polls user code.
+        let (session, had_idle_request) = unsafe {
+            let state = &*self.state.get();
+            (state.session.upgrade(), state.idle_request.is_some())
+        };
+        if let Some(session) = session {
+            session.turn_kind(TurnKind::Normal);
+            if had_idle_request {
+                self.sync_idle_callback(window);
+            }
+        }
+    }
+
+    fn run_safari_idle_turn(self: &Arc<Self>, window: &web_sys::Window) {
+        debug_assert_eq!(std::thread::current().id(), self.main_thread_id);
+        // SAFETY: Only called on `self.main_thread_id`; borrow ends immediately.
+        let session = unsafe {
+            let state = &mut *self.state.get();
+            state.safari_idle_scheduled = false;
+            state.session.upgrade()
+        };
+        if let Some(session) = session {
+            session.turn_kind(TurnKind::Idle);
+            self.sync_idle_callback(window);
+        }
+    }
+
+    fn run_idle_slice(self: &Arc<Self>, deadline: web_sys::IdleDeadline) {
+        debug_assert_eq!(std::thread::current().id(), self.main_thread_id);
+        // SAFETY: Only called on `self.main_thread_id`; borrow ends immediately.
+        let session = unsafe {
+            let state = &mut *self.state.get();
+            state.idle_request = None;
+            state.in_idle_callback = true;
+            state.session.upgrade()
+        };
+        let slot_for_rearm = self.clone();
+        let _finish_callback = gpui_util::defer(move || {
+            // SAFETY: Only runs on `slot_for_rearm.main_thread_id`.
+            let (is_open, deferred_closure) = unsafe {
+                let state = &mut *slot_for_rearm.state.get();
+                state.in_idle_callback = false;
+                if state.session.strong_count() > 0 {
+                    (true, None)
+                } else {
+                    (false, state.idle_closure.take())
+                }
+            };
+            drop(deferred_closure);
+            if is_open && let Some(window) = web_sys::window() {
+                slot_for_rearm.sync_idle_callback(&window);
+            }
+        });
+
+        let Some(session) = session else {
+            return;
+        };
+
+        let max_turns = session.pending_idle_turns();
+        if max_turns == 0 {
+            return;
+        }
+
+        let previous = IDLE_DEADLINE.with(|current| current.replace(Some(deadline.clone())));
+        let _restore_deadline = gpui_util::defer(move || {
+            IDLE_DEADLINE.with(|current| *current.borrow_mut() = previous);
+        });
+
+        for turn_index in 0..max_turns {
+            if turn_index > 0 && deadline.time_remaining() <= 0.0 {
+                let now = Instant::now();
+                let has_expired_deadline = match session.next_idle_turn() {
+                    NextIdleTurn::Deadline(next_deadline) => next_deadline <= now,
+                    NextIdleTurn::Empty | NextIdleTurn::Untimed => false,
+                };
+                if !has_expired_deadline {
+                    break;
+                }
+            }
+            if !session.turn_kind(TurnKind::Idle) {
+                break;
+            }
+        }
+    }
+
+    /// Keeps at most one `requestIdleCallback` armed on `window`, configured for
+    /// the session's earliest pending idle deadline. When the browser gives up
+    /// waiting for idle time, that deadline has passed, and `TurnKind::Idle`
+    /// takes the work it belongs to first.
+    fn sync_idle_callback(self: &Arc<Self>, window: &web_sys::Window) {
+        debug_assert_eq!(std::thread::current().id(), self.main_thread_id);
+        // SAFETY: Only called on `self.main_thread_id`; borrow ends immediately.
+        let session = unsafe {
+            let state = &*self.state.get();
+            if state.in_idle_callback {
+                return;
+            }
+            state.session.upgrade()
+        };
+        let Some(session) = session else {
+            return;
+        };
+
+        if !idle_callback_supported(window) {
+            if session.pending_idle_turns() == 0 {
+                return;
+            }
+            // SAFETY: Only called on `self.main_thread_id`; borrow ends immediately.
+            let already_scheduled = unsafe {
+                let state = &mut *self.state.get();
+                std::mem::replace(&mut state.safari_idle_scheduled, true)
+            };
+            if !already_scheduled {
+                let slot = self.clone();
+                let callback_window = window.clone();
+                let callback = Closure::once_into_js(move || {
+                    slot.run_safari_idle_turn(&callback_window);
+                });
+                window
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                        callback.unchecked_ref(),
+                        0,
+                    )
+                    .ok();
+            }
+            return;
+        }
+
+        let required = session.next_idle_turn();
+        // SAFETY: Only called on `self.main_thread_id`; borrow ends before browser FFI.
+        let (cancel_handle, callback_fn) = unsafe {
+            let state = &mut *self.state.get();
+            match (&state.idle_request, required) {
+                (None, NextIdleTurn::Empty) => return,
+                (Some(active), NextIdleTurn::Empty) => {
+                    let handle = active.handle;
+                    state.idle_request = None;
+                    (Some(handle), None)
+                }
+                (Some(active), target) if active.target == target => return,
+                (_, NextIdleTurn::Untimed | NextIdleTurn::Deadline(_)) => {
+                    let previous = state.idle_request.take().map(|active| active.handle);
+                    let weak_slot: ArcWeak<Self> = Arc::downgrade(self);
+                    let closure = state.idle_closure.get_or_insert_with(move || {
+                        Closure::new(move |deadline: web_sys::IdleDeadline| {
+                            if let Some(slot) = weak_slot.upgrade() {
+                                slot.run_idle_slice(deadline);
+                            }
+                        })
+                    });
+                    let function: js_sys::Function =
+                        closure.as_ref().unchecked_ref::<js_sys::Function>().clone();
+                    (previous, Some(function))
+                }
+            }
+        };
+
+        if let Some(handle) = cancel_handle {
+            window.cancel_idle_callback(handle);
+        }
+
+        let Some(callback_fn) = callback_fn else {
+            return;
+        };
+
+        let result = match required {
+            NextIdleTurn::Empty => return,
+            NextIdleTurn::Deadline(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let options = web_sys::IdleRequestOptions::new();
+                options.set_timeout(idle_request_timeout_millis(remaining));
+                window.request_idle_callback_with_options(&callback_fn, &options)
+            }
+            NextIdleTurn::Untimed => window.request_idle_callback(&callback_fn),
+        };
+
+        match result {
+            Ok(handle) => {
+                // SAFETY: Only called on `self.main_thread_id`.
+                let closed = unsafe {
+                    let state = &mut *self.state.get();
+                    if state.session.strong_count() > 0 {
+                        state.idle_request = Some(ActiveIdleRequest {
+                            handle,
+                            target: required,
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if closed {
+                    window.cancel_idle_callback(handle);
+                }
+            }
+            Err(error) => {
+                log::error!("requestIdleCallback failed: {error:?}");
+            }
+        }
+    }
+}
+
+/// Owns the browser window thread's foreground task session.
+pub struct WebForegroundSession {
+    session: Rc<ForegroundSession>,
+    slot: Arc<WebSessionSlot>,
+    executor: ForegroundExecutor,
+}
+
+impl WebForegroundSession {
+    pub fn executor(&self) -> &ForegroundExecutor {
+        &self.executor
+    }
+}
+
+impl Drop for WebForegroundSession {
+    fn drop(&mut self) {
+        assert_eq!(std::thread::current().id(), self.slot.main_thread_id);
+        // SAFETY: `WebForegroundSession` is `!Send` (owns `Rc<ForegroundSession>`)
+        // and bound to `main_thread_id`; resetting `state.session` to `RcWeak::new()`
+        // releases the non-atomic weak count on `main_thread_id` before `self.slot` drops.
+        let (idle_request, drop_closure) = unsafe {
+            let state = &mut *self.slot.state.get();
+            state.session = RcWeak::new();
+            let idle_request = state.idle_request.take();
+            let drop_closure = if state.in_idle_callback {
+                None
+            } else {
+                state.idle_closure.take()
+            };
+            (idle_request, drop_closure)
+        };
+        if let Some(active) = idle_request
+            && let Some(window) = web_sys::window()
+        {
+            window.cancel_idle_callback(active.handle);
+        }
+        drop(drop_closure);
+        self.session.close();
+    }
 }
 
 thread_local! {
@@ -244,6 +522,54 @@ impl WebDispatcher {
     fn on_main_thread(&self) -> bool {
         std::thread::current().id() == self.main_thread_id
     }
+
+    /// Creates a [`WebForegroundSession`] bound to the browser window thread.
+    pub fn foreground_session(self: &Arc<Self>) -> WebForegroundSession {
+        assert!(
+            self.on_main_thread(),
+            "WebForegroundSession must be created on the browser window thread"
+        );
+        let slot = Arc::new(WebSessionSlot {
+            main_thread_id: self.main_thread_id,
+            state: UnsafeCell::new(WebSlotState {
+                session: RcWeak::new(),
+                idle_request: None,
+                idle_closure: None,
+                in_idle_callback: false,
+                safari_idle_scheduled: false,
+            }),
+        });
+        let main_thread_id = self.main_thread_id;
+        let mailbox = self.main_thread_mailbox.clone();
+        let session = Rc::new(ForegroundSession::new(self.clone(), {
+            let slot = Arc::downgrade(&slot);
+            move |dispatch| {
+                let Some(slot) = slot.upgrade() else {
+                    return;
+                };
+                if std::thread::current().id() == main_thread_id {
+                    schedule_foreground_turn(&browser_window(), slot, dispatch);
+                } else {
+                    let priority = match dispatch {
+                        LocalDispatch::Normal => Priority::Medium,
+                        LocalDispatch::WhenIdle { timeout: _ } => Priority::Low,
+                    };
+                    mailbox.post(priority, MainThreadItem::ForegroundTurn { slot, dispatch });
+                }
+            }
+        }));
+        // SAFETY: We just verified `self.on_main_thread()`, and `slot` has not
+        // been read yet while we are executing on the main thread.
+        unsafe {
+            (*slot.state.get()).session = Rc::downgrade(&session);
+        }
+        let executor = session.executor();
+        WebForegroundSession {
+            session,
+            slot,
+            executor,
+        }
+    }
 }
 
 impl PlatformDispatcher for WebDispatcher {
@@ -253,7 +579,12 @@ impl PlatformDispatcher for WebDispatcher {
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
         if !self.supports_threads {
-            self.dispatch_on_main_thread(runnable, priority);
+            if self.on_main_thread() {
+                schedule_runnable(&browser_window(), runnable);
+            } else {
+                self.main_thread_mailbox
+                    .post(priority, MainThreadItem::Runnable(runnable));
+            }
             return;
         }
 
@@ -265,15 +596,6 @@ impl PlatformDispatcher for WebDispatcher {
 
         if let Err(error) = result {
             log::error!("dispatch: failed to send to background queue: {error:?}");
-        }
-    }
-
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
-        if self.on_main_thread() {
-            schedule_runnable(&browser_window(), runnable);
-        } else {
-            self.main_thread_mailbox
-                .post(priority, MainThreadItem::Runnable(runnable));
         }
     }
 
@@ -314,19 +636,6 @@ impl PlatformDispatcher for WebDispatcher {
         }
     }
 
-    fn dispatch_on_main_thread_when_idle(
-        &self,
-        runnable: RunnableVariant,
-        timeout: Option<Duration>,
-    ) {
-        if self.on_main_thread() {
-            schedule_idle_runnable(&browser_window(), runnable, timeout);
-        } else {
-            self.main_thread_mailbox
-                .post(Priority::Low, MainThreadItem::Idle { runnable, timeout });
-        }
-    }
-
     fn idle_time_remaining(&self) -> Option<Duration> {
         if !self.on_main_thread() {
             return None;
@@ -353,9 +662,6 @@ fn execute_on_main_thread(window: &web_sys::Window, item: MainThreadItem) {
         MainThreadItem::Runnable(runnable) => {
             runnable.run();
         }
-        MainThreadItem::Idle { runnable, timeout } => {
-            schedule_idle_runnable(window, runnable, timeout);
-        }
         MainThreadItem::Delayed { runnable, millis } => {
             let callback = Closure::once_into_js(move || {
                 runnable.run();
@@ -367,6 +673,13 @@ fn execute_on_main_thread(window: &web_sys::Window, item: MainThreadItem) {
                 )
                 .ok();
         }
+        // A turn requested by a worker has already waited for the mailbox to
+        // drain, so take it here instead of behind another timer, which the
+        // browser also throttles in a hidden tab.
+        MainThreadItem::ForegroundTurn { slot, dispatch } => match dispatch {
+            LocalDispatch::Normal => slot.run_normal_turn(window),
+            LocalDispatch::WhenIdle { timeout: _ } => slot.sync_idle_callback(window),
+        },
     }
 }
 
@@ -379,39 +692,22 @@ thread_local! {
     static IDLE_CALLBACK_SUPPORTED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Registers one `requestIdleCallback` per runnable, mirroring how
-/// `dispatch_after` maps each timer to its own platform alarm. The browser
-/// already provides the queue semantics a central pump would rebuild: idle
-/// callbacks run in registration order, an idle period drains as many as its
-/// deadline allows, and a callback whose `timeout` expires is posted as an
-/// ordinary task instead.
-fn schedule_idle_runnable(
+fn schedule_foreground_turn(
     window: &web_sys::Window,
-    runnable: RunnableVariant,
-    timeout: Option<Duration>,
+    slot: Arc<WebSessionSlot>,
+    dispatch: LocalDispatch,
 ) {
-    if !idle_callback_supported(window) {
-        // Safari: run idle work as ordinary macrotasks. With no metered
-        // deadline, `idle_time_remaining` stays `None` and idle tasks bound
-        // their own slices.
-        schedule_runnable(window, runnable);
-        return;
-    }
-    let callback = Closure::once_into_js(move |deadline: web_sys::IdleDeadline| {
-        IDLE_DEADLINE.with(|current| *current.borrow_mut() = Some(deadline));
-        runnable.run();
-        IDLE_DEADLINE.with(|current| *current.borrow_mut() = None);
-    });
-    let result = match timeout {
-        Some(timeout) => {
-            let options = web_sys::IdleRequestOptions::new();
-            options.set_timeout(timeout.as_millis().min(u32::MAX as u128) as u32);
-            window.request_idle_callback_with_options(callback.unchecked_ref(), &options)
+    match dispatch {
+        LocalDispatch::Normal => {
+            let callback_window = window.clone();
+            let callback = Closure::once_into_js(move || {
+                slot.run_normal_turn(&callback_window);
+            });
+            window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), 0)
+                .ok();
         }
-        None => window.request_idle_callback(callback.unchecked_ref()),
-    };
-    if let Err(error) = result {
-        log::error!("requestIdleCallback failed: {error:?}");
+        LocalDispatch::WhenIdle { timeout: _ } => slot.sync_idle_callback(window),
     }
 }
 

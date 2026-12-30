@@ -395,9 +395,7 @@ mod tests {
 
         // AppKit stops the link before a transaction. Finish only after the
         // transaction reclaims the call. Both outcomes must wake the waiter.
-        let real =
-            gpui::ForegroundExecutor::new(Arc::new(gpui_platform_apple::AppleDispatcher::new()))
-                .background_executor();
+        let real = gpui_platform_apple::AppleDispatcher::background_executor();
         for fail in [false, true] {
             prefetch();
             let acquiring = request.mailbox.begin().unwrap();

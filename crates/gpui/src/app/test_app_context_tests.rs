@@ -1,8 +1,9 @@
 use crate::{
-    Bounds, Capslock, CursorStyle, Empty, EmptyView, FileDropEvent, FocusHandle, Global, Modifiers,
-    MouseButton, MouseExitEvent, OperatingSystem, Platform as _, PlatformInfo, PlatformTarget,
-    PlatformWindow as _, QuitMode, TestAppContext, VisualTestContext, Window, WindowBounds,
-    WindowOptions, div, point, prelude::*, px, size,
+    Bounds, Capslock, CursorStyle, Empty, EmptyView, ExternalPaths, FileDropEvent, FocusHandle,
+    Global, Modifiers, MouseButton, MouseExitEvent, OperatingSystem, Pixels, Platform as _,
+    PlatformInfo, PlatformInput, PlatformTarget, PlatformWindow as _, Point, QuitMode,
+    TestAppContext, VisualTestContext, Window, WindowBounds, WindowOptions, div, point, prelude::*,
+    px, size,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -557,6 +558,7 @@ fn windows_report_their_placement(cx: &mut TestAppContext) {
     let mut window = open(WindowBounds::Maximized(bounds));
     assert_eq!(window.update(placement), maximized);
     window.update(|window, _| window.set_bounds(Bounds::default(), None));
+    window.run_until_parked();
     assert_eq!(window.update(placement), maximized);
     window.update(|window, _| window.toggle_fullscreen());
     assert_eq!(window.update(placement), fullscreen);
@@ -616,5 +618,135 @@ fn platform_decides_whether_the_default_quit_mode_quits() {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(quit.get(), quits, "{os:?}");
+    }
+}
+
+/// A 100px pad at the window's origin that reports hover and exits.
+#[derive(Clone, Default)]
+struct HoverPad {
+    hovered: Rc<Cell<bool>>,
+    mouse_exits: Rc<Cell<usize>>,
+    file_drop_exits: Rc<Cell<usize>>,
+}
+
+impl Render for HoverPad {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let HoverPad {
+            hovered,
+            mouse_exits,
+            file_drop_exits,
+        } = self.clone();
+        div().size_full().child(
+            div()
+                .id("pad")
+                .size(px(100.))
+                .on_hover(move |is_hovered, _, _| hovered.set(*is_hovered))
+                .on_mouse_exit(move |_, _, _| mouse_exits.update(|count| count + 1))
+                .on_file_drop_exit(move |_, _, _| file_drop_exits.update(|count| count + 1)),
+        )
+    }
+}
+
+const ON_PAD: Point<Pixels> = point(px(50.), px(50.));
+
+fn open_hover_pad(cx: &mut TestAppContext) -> (HoverPad, VisualTestContext) {
+    let pad = HoverPad::default();
+    let (_, cx) = cx.add_window_view(|_, _| pad.clone());
+    (pad, cx)
+}
+
+/// Repaints twice, since a repaint can hover elements again after an event.
+fn repaint(cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+}
+
+fn exit_from(position: Point<Pixels>) -> MouseExitEvent {
+    MouseExitEvent {
+        position,
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    }
+}
+
+#[gpui::test]
+fn nothing_is_hovered_before_the_pointer_enters(cx: &mut TestAppContext) {
+    // The test window reports the pointer at its origin, over the pad.
+    let (pad, mut cx) = open_hover_pad(cx);
+    repaint(&mut cx);
+    assert!(!pad.hovered.get());
+}
+
+#[gpui::test]
+fn repaints_after_a_mouse_exit_hover_nothing(cx: &mut TestAppContext) {
+    let (pad, mut cx) = open_hover_pad(cx);
+    // Backends report the exit either outside the window or at the last position inside.
+    for exit_position in [ON_PAD, point(px(-5.), px(50.))] {
+        cx.simulate_mouse_move(ON_PAD, None, Modifiers::default());
+        repaint(&mut cx);
+        assert!(pad.hovered.get());
+
+        cx.simulate_event(exit_from(exit_position));
+        assert_eq!(pad.mouse_exits.take(), 1);
+        repaint(&mut cx);
+        assert!(!pad.hovered.get());
+
+        // Resizing reads the pointer position from the platform again.
+        cx.simulate_resize(size(px(500.), px(400.)));
+        repaint(&mut cx);
+        assert!(!pad.hovered.get());
+
+        cx.simulate_event(exit_from(exit_position));
+        assert_eq!(pad.mouse_exits.take(), 0, "the pointer had already left");
+    }
+}
+
+#[gpui::test]
+fn repaints_after_a_file_drag_exit_hover_nothing(cx: &mut TestAppContext) {
+    let (pad, mut cx) = open_hover_pad(cx);
+    cx.simulate_event(FileDropEvent::Entered {
+        position: ON_PAD,
+        paths: ExternalPaths(Default::default()),
+    });
+    cx.simulate_event(FileDropEvent::Exited);
+    assert_eq!(pad.file_drop_exits.get(), 1);
+    repaint(&mut cx);
+    assert!(!pad.hovered.get());
+}
+
+#[gpui::test]
+fn entering_the_window_hovers_the_current_position(cx: &mut TestAppContext) {
+    let (pad, mut cx) = open_hover_pad(cx);
+    cx.simulate_mouse_move(ON_PAD, None, Modifiers::default());
+    cx.simulate_event(exit_from(ON_PAD));
+
+    for (position, hovered) in [(point(px(150.), px(150.)), false), (ON_PAD, true)] {
+        cx.platform_window().simulate_mouse_enter(position);
+        repaint(&mut cx);
+        assert_eq!(pad.hovered.get(), hovered);
+        assert_eq!(cx.update(|window, _| window.mouse_position()), position);
+        cx.simulate_event(exit_from(position));
+    }
+}
+
+#[gpui::test]
+fn a_mouse_exit_repaints_hover_styles(cx: &mut TestAppContext) {
+    let (_, mut cx) = open_hover_pad(cx);
+    cx.simulate_mouse_move(ON_PAD, None, Modifiers::default());
+    repaint(&mut cx);
+    // Dispatch to the window alone. A platform exit also changes the hover
+    // status, which repaints by itself.
+    for repaints in [true, false] {
+        let dirty = cx.update(|window, cx| {
+            window.dispatch_event(PlatformInput::MouseExited(exit_from(ON_PAD)), cx);
+            window.invalidator.is_dirty()
+        });
+        assert_eq!(dirty, repaints);
+        repaint(&mut cx);
     }
 }

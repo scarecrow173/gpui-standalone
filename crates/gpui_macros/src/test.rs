@@ -121,7 +121,6 @@ pub(crate) struct TestHarness {
     setup: Tokens,
     teardown: Tokens,
     borrowed_apps: Vec<(Ident, Ident)>,
-    needs_executor: bool,
 }
 
 pub(crate) enum ContextKind {
@@ -134,7 +133,7 @@ impl TestHarness {
         let cx = format_ident!("cx_{ix}");
         self.setup.extend(quote! {
             let mut #cx = ::gpui::TestAppContext::for_test(
-                runtime.scheduler(),
+                runtime.driver(),
                 stringify!(#test_name),
             );
             let _entity_refcounts = #cx.read(::gpui::App::ref_counts_drop_handle);
@@ -158,8 +157,9 @@ impl TestHarness {
     }
 
     pub(crate) fn background_executor(&mut self) -> Tokens {
-        self.needs_executor = true;
-        quote!(foreground_executor.background_executor())
+        quote!(::gpui::BackgroundExecutor::from(
+            runtime.driver().background()
+        ))
     }
 
     pub(crate) fn run(
@@ -172,18 +172,9 @@ impl TestHarness {
             setup,
             teardown,
             borrowed_apps,
-            needs_executor,
         } = self;
-        let needs_executor = needs_executor || asyncness.is_some();
-        let executor = needs_executor.then(|| {
-            quote! {
-                let foreground_executor = ::gpui::ForegroundExecutor::from(runtime.scheduler().foreground());
-            }
-        });
         let call = match asyncness {
-            Some(_) => {
-                quote!(::gpui::TestForegroundExecutorExt::block_test(&foreground_executor, #call))
-            }
+            Some(_) => quote!(runtime.driver().block_on(#call)),
             None => call,
         };
         let call = borrowed_apps
@@ -191,15 +182,12 @@ impl TestHarness {
             .rev()
             .fold(call, |call, (cx, app)| quote!(#cx.update(|#app| #call)));
         let binding = result.as_ref().map(|name| quote!(let #name =));
-        let drop_executor = needs_executor.then(|| quote!(drop(foreground_executor);));
 
         // Keep every context's refcounts alive while the runtime cancels pending
         // tasks: they can hold entity handles even after all runnable work has stopped.
         quote! {
-            #executor
             #setup
             #binding #call;
-            #drop_executor
             #teardown
             runtime.finish();
             #result

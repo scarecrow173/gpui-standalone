@@ -1,5 +1,5 @@
 use crate::{
-    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
+    AppleActivity, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
     events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
     renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
 };
@@ -228,6 +228,7 @@ impl MenuActions {
 }
 
 pub(crate) struct MacPlatformState {
+    _foreground_session: gpui_platform_apple::AppleForegroundSession,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
@@ -287,7 +288,8 @@ impl MacPlatform {
 
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
-        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
+        let foreground_session = gpui_platform_apple::AppleForegroundSession::new();
+        let foreground_executor = foreground_session.executor().clone();
 
         #[cfg(feature = "font-kit")]
         let text_system = Arc::new(gpui_platform_apple::AppleTextSystem::new());
@@ -307,6 +309,7 @@ impl MacPlatform {
             activation_policy: ActivationPolicy::Regular,
             application_created: false,
             text_system,
+            _foreground_session: foreground_session,
             foreground_executor,
             renderer_context: renderer::Context::default(),
             general_pasteboard: Pasteboard::general(),
@@ -606,29 +609,33 @@ impl Platform for MacPlatform {
         // double-borrowing the app state in the `on_close` callbacks for our open windows. To solve
         // this, we make quitting the application asynchronous so that we aren't holding borrows to
         // the app state on the stack when we actually terminate the app.
-
-        // Without `NSApplication` running, `terminate:` would exit without calling back.
-        let quit = if self.0.lock().headless_windows.is_some() {
-            stop_run_loop
-        } else {
-            terminate
+        //
+        // Queueing on the foreground executor also orders `quit` behind any foreground tasks
+        // spawned earlier, even when a burst yields across `CFRunLoop` slices.
+        let (headless, executor) = {
+            let state = self.0.lock();
+            (
+                state.headless_windows.is_some(),
+                state.foreground_executor.clone(),
+            )
         };
-        // SAFETY: Neither function reads the context pointer.
-        unsafe {
-            DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
-        }
-
-        extern "C" fn stop_run_loop(_: *mut c_void) {
-            // SAFETY: The main run loop lives as long as the process.
-            unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
-        }
-
-        extern "C" fn terminate(_: *mut c_void) {
-            unsafe {
-                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
-            }
-        }
+        executor
+            .spawn(async move {
+                if headless {
+                    // Without `NSApplication` running, `terminate:` would exit without calling back.
+                    // SAFETY: The main run loop lives as long as the process.
+                    unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
+                } else {
+                    // SAFETY: `foreground_executor` polls on the main thread, and `terminate:`
+                    // accepts a null sender.
+                    unsafe {
+                        let app: *mut AnyObject =
+                            msg_send![class!(NSApplication), sharedApplication];
+                        let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
+                    }
+                }
+            })
+            .detach();
     }
 
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
@@ -917,6 +924,12 @@ impl Platform for MacPlatform {
                     _ = done_tx.send(Err(anyhow!("macOS could not create the open dialog")));
                     return;
                 };
+                if let Some(url) = options
+                    .starting_directory
+                    .and_then(NSURL::from_directory_path)
+                {
+                    panel.setDirectoryURL(Some(&url));
+                }
                 panel.setCanChooseDirectories(options.directories);
                 panel.setCanChooseFiles(options.files);
                 panel.setAllowsMultipleSelection(options.multiple);

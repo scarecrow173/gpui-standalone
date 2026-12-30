@@ -30,22 +30,18 @@ mod executor;
 pub use entity::TestEntityExt;
 pub use executor::TestBackgroundExecutorExt;
 #[cfg(not(target_family = "wasm"))]
-pub use executor::TestForegroundExecutorExt;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use executor::wait_for;
 
-use crate::{Entity, Subscription, TestAppContext, calculate_seeds};
+use crate::{Entity, Subscription, TestAppContext};
 use futures::StreamExt as _;
-use gpui_scheduler::{TestRuntime, TestSchedulerConfig};
+use gpui_scheduler::{
+    TestRuntime, TestSchedulerConfig, calculate_seeds, default_seed, env_seed, print_seed_progress,
+};
 use proptest::prelude::{Just, Strategy, any};
 use std::{
     panic::{self, RefUnwindSafe, UnwindSafe},
     pin::Pin,
 };
-
-pub(crate) fn default_seed() -> u64 {
-    crate::seeds::env_seed().unwrap_or(0)
-}
 
 pub(crate) fn new_runtime(seed: u64) -> TestRuntime {
     TestRuntime::new(TestSchedulerConfig::with_seed(seed))
@@ -58,7 +54,7 @@ pub(crate) fn new_runtime(seed: u64) -> TestRuntime {
 /// Note: this function is not intended to be used directly. Rather, it is
 /// public so that it can be used from the `property_test` macro.
 pub fn seed_strategy() -> impl Strategy<Value = u64> {
-    match crate::seeds::env_seed() {
+    match env_seed() {
         Some(seed) => Just(seed).boxed(),
         None => any::<u64>().no_shrink().boxed(),
     }
@@ -116,11 +112,12 @@ pub fn run_test(
 ) {
     init_logger();
     let (seeds, is_multiple_runs) = calculate_seeds(num_iterations as u64, explicit_seeds);
+    let print_progress = is_multiple_runs && print_seed_progress();
 
     for seed in seeds {
         let mut attempt = 0;
         loop {
-            if is_multiple_runs {
+            if print_progress {
                 eprintln!("seed = {seed}");
             }
             let result = panic::catch_unwind(|| test_fn(new_runtime(seed), seed));
@@ -210,20 +207,20 @@ mod tests {
 
         // The task owns an executor, so only teardown can break the cycle.
         fn park_and_fail(runtime: TestRuntime) {
-            let scheduler = runtime.scheduler();
+            let driver = runtime.driver();
             let (wake, woken) = oneshot::channel::<()>();
             let resource = Rc::new(());
             RESOURCE.set(Rc::downgrade(&resource));
             WAKE.set(Some(wake));
-            let executor = scheduler.foreground();
-            scheduler
+            let executor = driver.foreground();
+            driver
                 .foreground()
                 .spawn(async move {
                     woken.await.ok();
                     drop((resource, executor));
                 })
                 .detach();
-            scheduler.run();
+            driver.run();
             assert!(RESOURCE.with_borrow(|resource| resource.upgrade().is_some()));
             panic!("expected test failure");
         }
